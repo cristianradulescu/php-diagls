@@ -74,8 +74,9 @@ the schema).
   access is available or needed for `go test ./...`; the `docker` CLI binary
   just needs to exist on PATH (it does in this environment) for `exec.Command`
   to run and fail cleanly.
-- The binary takes no flags. LSP communication is always over stdin/stdout
-  and logs always go to stderr.
+- The binary's only flag is `--stdio`, a no-op accepted because LSP clients
+  pass it by convention; unknown flags still fail. LSP communication is
+  always over stdin/stdout and logs (and flag usage/errors) always go to stderr.
 
 ## Style notes
 - Commit messages are short, imperative, no prefix (e.g. "Fix formatting

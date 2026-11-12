@@ -142,6 +142,8 @@ Add the `format` configuration to your php-cs-fixer provider:
 
 ### Editor Integration
 
+The server always communicates over stdin/stdout. A `--stdio` argument (which some clients, e.g. vscode-languageclient, add automatically) is accepted and ignored.
+
 #### Neovim
 
 ```lua

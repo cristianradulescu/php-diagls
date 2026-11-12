@@ -15,6 +15,12 @@ import (
 )
 
 func main() {
+	// Many LSP clients pass --stdio to select the transport. It's the only
+	// one this server speaks, so the flag is accepted and ignored.
+	flag.Bool("stdio", false, "accepted for client compatibility; stdio is the only transport")
+	// Usage and flag errors must never reach stdout, which the LSP stream owns.
+	// flag already defaults to stderr; set it explicitly so that stays true.
+	flag.CommandLine.SetOutput(os.Stderr)
 	flag.Parse()
 
 	// LSP traffic owns stdout, so logs must never go there. log's default
