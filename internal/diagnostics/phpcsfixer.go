@@ -3,6 +3,7 @@ package diagnostics
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -351,12 +352,18 @@ func (dp *PhpCsFixer) Format(ctx context.Context, filePath string, content strin
 		log.Printf("%s%s php-cs-fixer completed successfully in %v, output length: %d bytes", logging.LogTagLSP, logging.LogTagServer, duration, len(result.Stdout))
 	}
 
-	diffStr := strings.TrimSpace(string(result.Stdout))
-	if diffStr == "" {
+	// Pass stdout untrimmed: trimming could eat a whitespace-only final "+"
+	// line or a final blank context line, which the verified apply needs.
+	diffStr := string(result.Stdout)
+	if strings.TrimSpace(diffStr) == "" {
 		return content, nil
 	}
 
 	formattedContent, err := utils.ApplyUnifiedDiff(content, diffStr)
+	if errors.Is(err, utils.ErrNoHunks) && result.ExitCode == 0 {
+		// Exit code 0 means nothing to fix; the output is only report text.
+		return content, nil
+	}
 	if err != nil {
 		return content, fmt.Errorf("failed to apply diff: %w", err)
 	}

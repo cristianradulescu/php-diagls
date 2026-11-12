@@ -1,6 +1,7 @@
 package utils_test
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/cristianradulescu/php-diagls/internal/utils"
@@ -40,7 +41,7 @@ function hello() {
 ?>`,
 			diff: `--- a/test.php
 +++ b/test.php
-@@ -1,5 +1,5 @@
+@@ -1,5 +1,6 @@
  <?php
 -function hello() {
 -    echo "world";
@@ -219,7 +220,7 @@ line 5`,
 		},
 		{
 			name:     "entire file replacement",
-			original: `old line 1\nold line 2`,
+			original: "old line 1\nold line 2",
 			diff: `--- a/test.php
 +++ b/test.php
 @@ -1,2 +1,2 @@
@@ -262,7 +263,7 @@ new line 2
 			wantErr: false,
 		},
 		{
-			name:     "malformed hunk header - should handle gracefully",
+			name:     "malformed hunk header is an error",
 			original: "line 1\nline 2",
 			diff: `--- a/test.php
 +++ b/test.php
@@ -270,15 +271,15 @@ new line 2
  line 1
  line 2`,
 			expected: "line 1\nline 2",
-			wantErr:  false,
+			wantErr:  true,
 		},
 		{
-			name:     "diff with only header lines",
+			name:     "diff with only header lines has no hunks",
 			original: "line 1\nline 2",
 			diff: `--- a/test.php
 +++ b/test.php`,
 			expected: "line 1\nline 2",
-			wantErr:  false,
+			wantErr:  true,
 		},
 		{
 			name:     "very long lines",
@@ -428,6 +429,247 @@ new line 2
 					"Want:\n%q\n"+
 					"=====================================",
 					result, tt.expected)
+			}
+		})
+	}
+}
+
+// TestApplyUnifiedDiff_Verification covers diffs that don't apply cleanly to
+// the given original: they must fail (returning the original unchanged)
+// instead of producing wrong content.
+func TestApplyUnifiedDiff_Verification(t *testing.T) {
+	const decoratedOriginal = "<?php\n$a=1;\n$b=2;\n$c=3;\n$d=4;\n"
+	const decoratedDiff = "   1) php://stdin\n      ---------- begin diff ----------\n--- Original\n+++ New\n@@ -1,5 +1,5 @@\n <?php\n-$a=1;\n+$a = 1;\n $b=2;\n $c=3;\n $d=4;\n      ----------- end diff -----------"
+
+	tests := []struct {
+		name      string
+		original  string
+		diff      string
+		expected  string
+		wantErr   bool
+		wantErrIs error
+	}{
+		{
+			name:     "context line mismatch",
+			original: "a\nb\nc\n",
+			diff:     "--- Original\n+++ New\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n x",
+			expected: "a\nb\nc\n",
+			wantErr:  true,
+		},
+		{
+			name:     "removed line mismatch",
+			original: "a\nb\nc\n",
+			diff:     "--- Original\n+++ New\n@@ -1,3 +1,3 @@\n a\n-x\n+B\n c",
+			expected: "a\nb\nc\n",
+			wantErr:  true,
+		},
+		{
+			name:     "trailing whitespace difference is a mismatch",
+			original: "a\nb \n",
+			diff:     "@@ -1,2 +1,2 @@\n a\n-b\n+B",
+			expected: "a\nb \n",
+			wantErr:  true,
+		},
+		{
+			name:     "php-cs-fixer text report decoration around the diff",
+			original: decoratedOriginal,
+			diff:     decoratedDiff,
+			expected: "<?php\n$a = 1;\n$b=2;\n$c=3;\n$d=4;\n",
+		},
+		{
+			name:     "decorated diff with report footer and trailing newlines",
+			original: decoratedOriginal,
+			diff:     decoratedDiff + "\n\nFound 1 of 1 files that can be fixed in 0.010 seconds, 14.00 MB memory used\n",
+			expected: "<?php\n$a = 1;\n$b=2;\n$c=3;\n$d=4;\n",
+		},
+		{
+			name:     "unparseable hunk header",
+			original: "a\nb\n",
+			diff:     "@@ -x,1 +1,1 @@\n-a\n+A",
+			expected: "a\nb\n",
+			wantErr:  true,
+		},
+		{
+			name:     "hunk header missing closing @@",
+			original: "a\nb\n",
+			diff:     "@@ -1,1 +1,1\n-a\n+A",
+			expected: "a\nb\n",
+			wantErr:  true,
+		},
+		{
+			name:     "start line 0 with a non-zero count",
+			original: "a\nb\n",
+			diff:     "@@ -0,1 +1,1 @@\n-a\n+A",
+			expected: "a\nb\n",
+			wantErr:  true,
+		},
+		{
+			name:     "hunk runs past the end of the original",
+			original: "a\nb\n",
+			diff:     "@@ -2,2 +2,2 @@\n b\n-c\n+C",
+			expected: "a\nb\n",
+			wantErr:  true,
+		},
+		{
+			name:     "hunk starts past the end of the original",
+			original: "a\nb\n",
+			diff:     "@@ -5 +5 @@\n-e\n+E",
+			expected: "a\nb\n",
+			wantErr:  true,
+		},
+		{
+			name:     "absurd hunk header numbers don't overflow the bounds check",
+			original: "a\nb\n",
+			diff:     "@@ -9223372036854775807,9223372036854775807 +1 @@\n-a",
+			expected: "a\nb\n",
+			wantErr:  true,
+		},
+		{
+			name:     "overlapping hunks",
+			original: "a\nb\nc\nd\n",
+			diff:     "@@ -1,2 +1,2 @@\n-a\n+A\n b\n@@ -2,2 +2,2 @@\n-b\n+B\n c",
+			expected: "a\nb\nc\nd\n",
+			wantErr:  true,
+		},
+		{
+			name:     "hunks out of order",
+			original: "a\nb\nc\nd\n",
+			diff:     "@@ -4 +4 @@\n-d\n+D\n@@ -1 +1 @@\n-a\n+A",
+			expected: "a\nb\nc\nd\n",
+			wantErr:  true,
+		},
+		{
+			name:     "hunk body longer than its header counts",
+			original: "a\nb\n",
+			diff:     "@@ -1 +1 @@\n-a\n+A\n+extra",
+			expected: "a\nb\n",
+			wantErr:  true,
+		},
+		{
+			name:     "hunk body shorter than its header counts",
+			original: "a\nb\nc\n",
+			diff:     "@@ -1,3 +1,3 @@\n-a\n+A\n b",
+			expected: "a\nb\nc\n",
+			wantErr:  true,
+		},
+		{
+			name:     "hunk truncated by the next hunk header",
+			original: "a\nb\nc\nd\n",
+			diff:     "@@ -1,2 +1,2 @@\n-a\n+A\n@@ -4 +4 @@\n-d\n+D",
+			expected: "a\nb\nc\nd\n",
+			wantErr:  true,
+		},
+		{
+			name:     "diff content before the first hunk",
+			original: "a\n",
+			diff:     "+stray\n@@ -1 +1 @@\n-a\n+A",
+			expected: "a\n",
+			wantErr:  true,
+		},
+		{
+			name:     "second file header after a hunk",
+			original: "a\nb\n",
+			diff:     "--- Original\n+++ New\n@@ -1 +1 @@\n-a\n+A\n--- Other\n+++ Other\n@@ -2 +2 @@\n-b\n+B",
+			expected: "a\nb\n",
+			wantErr:  true,
+		},
+		{
+			name:      "non-empty garbage with no hunk",
+			original:  "a\n",
+			diff:      "PHP Warning: something went wrong\nin some file\n",
+			expected:  "a\n",
+			wantErr:   true,
+			wantErrIs: utils.ErrNoHunks,
+		},
+		{
+			name:     "empty diff is no change",
+			original: "a\r\nb\n",
+			diff:     "",
+			expected: "a\r\nb\n",
+		},
+		{
+			name:     "newline-only diff is no change",
+			original: "a\n",
+			diff:     "\n\n",
+			expected: "a\n",
+		},
+		{
+			name:     "CRLF content round-trips",
+			original: "<?php\r\n$a=1;\r\n$b=2;\r\n",
+			diff:     "--- Original\r\n+++ New\r\n@@ -1,3 +1,3 @@\r\n <?php\r\n-$a=1;\r\n+$a = 1;\r\n $b=2;\r\n",
+			expected: "<?php\r\n$a = 1;\r\n$b=2;\r\n",
+		},
+		{
+			name:     "CRLF buffer with a diff that lost its carriage returns",
+			original: "<?php\r\n$a=1;\r\n$b=2;\r\n",
+			diff:     "--- Original\n+++ New\n@@ -1,3 +1,3 @@\n <?php\n-$a=1;\n+$a = 1;\n $b=2;\n",
+			expected: "<?php\r\n$a=1;\r\n$b=2;\r\n",
+			wantErr:  true,
+		},
+		{
+			name:     "empty line is an empty context line",
+			original: "<?php\n\n$a=1;\n",
+			diff:     "--- Original\n+++ New\n@@ -1,3 +1,3 @@\n <?php\n\n-$a=1;\n+$a = 1;",
+			expected: "<?php\n\n$a = 1;\n",
+		},
+		{
+			name:     "empty context line must match an empty original line",
+			original: "<?php\nx\n$a=1;\n",
+			diff:     "--- Original\n+++ New\n@@ -1,3 +1,3 @@\n <?php\n\n-$a=1;\n+$a = 1;",
+			expected: "<?php\nx\n$a=1;\n",
+			wantErr:  true,
+		},
+		{
+			name:     "whitespace-only final added line is kept",
+			original: "a\nb\n",
+			diff:     "@@ -1,2 +1,2 @@\n a\n-b\n+    \n",
+			expected: "a\n    \n",
+		},
+		{
+			name:     "final blank context line before the trailing newline",
+			original: "a\nb\n\n",
+			diff:     "@@ -1,3 +1,3 @@\n-a\n+A\n b\n \n",
+			expected: "A\nb\n\n",
+		},
+		{
+			name:     "no-newline marker for an original that has a final newline",
+			original: "<?php\necho 1;\n",
+			diff:     "@@ -1,2 +1,2 @@\n <?php\n-echo 1;\n\\ No newline at end of file\n+echo 1;",
+			expected: "<?php\necho 1;\n",
+			wantErr:  true,
+		},
+		{
+			name:     "no-newline marker on a line that is not the last",
+			original: "a\nb\nc",
+			diff:     "@@ -1 +1 @@\n-a\n+A\n\\ No newline at end of file",
+			expected: "a\nb\nc",
+			wantErr:  true,
+		},
+		{
+			name:     "no-newline marker outside a hunk",
+			original: "a\n",
+			diff:     "\\ No newline at end of file\n@@ -1 +1 @@\n-a\n+A",
+			expected: "a\n",
+			wantErr:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := utils.ApplyUnifiedDiff(tt.original, tt.diff)
+			if tt.wantErr && err == nil {
+				t.Errorf("Expected error but got none (result %q)", result)
+				return
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("Unexpected error: %v", err)
+				return
+			}
+			if tt.wantErrIs != nil && !errors.Is(err, tt.wantErrIs) {
+				t.Errorf("Expected error %v, got %v", tt.wantErrIs, err)
+			}
+			if result != tt.expected {
+				t.Errorf("\nGot:\n%q\n\nWant:\n%q", result, tt.expected)
 			}
 		})
 	}

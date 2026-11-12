@@ -56,7 +56,9 @@ the schema).
   (`fix - --diff`), gets a unified diff back, and applies it locally with
   `utils.ApplyUnifiedDiff` (in `internal/utils`). Exit code `8` from
   php-cs-fixer means "changes found", not a failure — only other non-zero
-  codes are treated as errors.
+  codes are treated as errors. `ApplyUnifiedDiff` verifies every
+  context/removed line and hunk count against the buffer and errors (format
+  fails, buffer untouched) if the diff doesn't apply exactly.
 - **mago is one provider running up to two tools.** `commands` (mago-only
   config field, default `["lint", "analyze"]`) picks which subcommands run;
   they run concurrently and identical diagnostics (e.g. parse errors, which

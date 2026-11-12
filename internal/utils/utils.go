@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -186,107 +188,236 @@ func HunkStartOffset(header string) (offset int, ok bool) {
 	return start - 1, true
 }
 
-// ApplyUnifiedDiff applies a unified diff to the original content to produce the modified content
-func ApplyUnifiedDiff(originalContent, diff string) (string, error) {
-	lines := strings.Split(originalContent, "\n")
-	diffLines := strings.Split(diff, "\n")
+// ErrNoHunks is returned by ApplyUnifiedDiff when the diff is not blank but
+// contains no hunk, so there is nothing that could be applied.
+var ErrNoHunks = errors.New("diff contains no hunks")
 
-	result := make([]string, 0, len(lines))
-	originalLineNum := 0
+// ApplyUnifiedDiff applies a single-file unified diff to originalContent and
+// returns the modified content. The diff is verified against the original
+// while it is applied: every context and removed line must equal the original
+// line it describes, hunks must lie within the original, in order and without
+// overlapping, and each hunk body must match its header's line counts. Any
+// violation returns an error (and originalContent), never a partially or
+// wrongly applied result. A blank diff means "no changes".
+//
+// Text outside hunks (e.g. a tool's report decoration around the diff) is
+// ignored, except that a line there which looks like diff content ('+', '-'
+// or '\' prefix, other than "---"/"+++" file headers before the first hunk)
+// is an error: it means the hunk counts and the body disagree.
+func ApplyUnifiedDiff(originalContent, diff string) (string, error) {
+	if strings.TrimSpace(diff) == "" {
+		return originalContent, nil
+	}
+
+	// orig holds the original's lines without their terminators; the final
+	// newline (if any) is tracked separately in origEOL.
+	orig := strings.Split(originalContent, "\n")
+	origEOL := strings.HasSuffix(originalContent, "\n")
+	if origEOL || originalContent == "" {
+		orig = orig[:len(orig)-1]
+	}
+
+	diffLines := strings.Split(diff, "\n")
+	fail := func(diffLine int, format string, args ...any) (string, error) {
+		return originalContent, fmt.Errorf("diff line %d: %s", diffLine+1, fmt.Sprintf(format, args...))
+	}
+
+	out := make([]string, 0, len(orig))
+	pos := 0 // index of the next original line not yet copied or consumed
+	seenHunk := false
 
 	// "\ No newline at end of file" refers to the diff line right before it:
 	// after a '-' line the original lacks a final newline, after a '+' line
 	// the new content does, and after a context line both do.
-	var prevKind byte
 	originalLacksEOL, newLacksEOL := false, false
-
-	// "---"/"+++" lines are file headers only before the first hunk. Inside
-	// a hunk they are content: adding "++$i;" shows up as "+++$i;", removing
-	// "--$i;" or "-- comment" as "---$i;" / "--- comment". php-cs-fixer emits
-	// a single-file diff, so there are no further file headers after that.
-	inHunk := false
+	newEndsAt := -1 // len(out) when the new side's marker was seen
 
 	i := 0
 	for i < len(diffLines) {
 		line := diffLines[i]
 
-		// Skip diff header lines
-		if !inHunk && (strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++")) {
-			i++
-			continue
-		}
-
-		// Handle hunk header
-		if strings.HasPrefix(line, "@@") {
-			inHunk = true
-			if offset, ok := HunkStartOffset(line); ok {
-				// Copy lines before this hunk
-				for originalLineNum < offset && originalLineNum < len(lines) {
-					result = append(result, lines[originalLineNum])
-					originalLineNum++
+		if !strings.HasPrefix(line, "@@") {
+			switch {
+			case !seenHunk && (strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++")):
+				// File header. Only before the first hunk: inside a hunk
+				// "+++$i;" / "---$i;" are content, and php-cs-fixer emits a
+				// single-file diff, so a later one can't be a header.
+			case strings.HasPrefix(line, "+"), strings.HasPrefix(line, "-"), strings.HasPrefix(line, `\`):
+				if seenHunk {
+					return fail(i, "diff content %q after a hunk ended (hunk header counts don't match its body?)", line)
 				}
+				return fail(i, "diff content %q before the first hunk", line)
+			default:
+				// Not diff content: blank lines, report text, decoration.
 			}
 			i++
 			continue
 		}
 
-		// Handle diff content
-		if len(line) == 0 {
-			i++
-			continue
+		h, ok := parseHunkHeader(line)
+		if !ok {
+			return fail(i, "malformed hunk header %q", line)
 		}
-
-		switch line[0] {
-		case ' ':
-			// Context line - copy from original
-			if originalLineNum < len(lines) {
-				result = append(result, lines[originalLineNum])
-				originalLineNum++
-			}
-		case '-':
-			// Removed line - skip it in original
-			if originalLineNum < len(lines) {
-				originalLineNum++
-			}
-		case '+':
-			// Added line - add to result
-			result = append(result, line[1:])
-		case '\\':
-			// "\ No newline at end of file" marker for the preceding line
-			switch prevKind {
-			case '-':
-				originalLacksEOL = true
-			case '+':
-				newLacksEOL = true
-			case ' ':
-				originalLacksEOL = true
-				newLacksEOL = true
-			}
+		if h.oldStart == 0 && h.oldCount > 0 {
+			return fail(i, "invalid hunk header %q: start line 0 with non-zero count", line)
 		}
-		prevKind = line[0]
-
+		start := h.oldOffset()
+		if start < pos {
+			return fail(i, "hunk %q starts before the end of the previous hunk (original line %d)", line, pos)
+		}
+		if start > len(orig) || h.oldCount > len(orig)-start { // no start+count: it could overflow
+			return fail(i, "hunk %q runs past the end of the original (%d lines)", line, len(orig))
+		}
+		out = append(out, orig[pos:start]...)
+		pos = start
+		seenHunk = true
 		i++
+
+		remOld, remNew := h.oldCount, h.newCount
+		var prev byte // kind of the previous hunk line, 0 if none
+		for {
+			if i >= len(diffLines) {
+				if remOld > 0 || remNew > 0 {
+					return fail(i-1, "diff ends inside a hunk (%d original and %d new lines missing)", remOld, remNew)
+				}
+				break
+			}
+			line := diffLines[i]
+
+			// An empty line is an empty context line: some producers drop
+			// the single space prefix of blank context lines.
+			kind, text := byte(' '), ""
+			if line != "" {
+				kind, text = line[0], line[1:]
+			}
+
+			if kind == '\\' {
+				// Belongs to the previous line, even after the counts are used up.
+				switch prev {
+				case '-', ' ':
+					if pos != len(orig) || origEOL {
+						return fail(i, "%q follows original line %d, but that line is not the original's last line without a newline", line, pos)
+					}
+					originalLacksEOL = true
+					if prev == ' ' {
+						newLacksEOL, newEndsAt = true, len(out)
+					}
+				case '+':
+					newLacksEOL, newEndsAt = true, len(out)
+				default:
+					return fail(i, "%q does not follow a hunk line", line)
+				}
+				prev = 0
+				i++
+				continue
+			}
+
+			if remOld == 0 && remNew == 0 {
+				break
+			}
+
+			switch kind {
+			case ' ':
+				if remOld == 0 || remNew == 0 {
+					return fail(i, "context line exceeds hunk header counts")
+				}
+				if orig[pos] != text {
+					return fail(i, "context line %q does not match original line %d %q", text, pos+1, orig[pos])
+				}
+				out = append(out, text)
+				pos++
+				remOld--
+				remNew--
+			case '-':
+				if remOld == 0 {
+					return fail(i, "removed line exceeds hunk header counts")
+				}
+				if orig[pos] != text {
+					return fail(i, "removed line %q does not match original line %d %q", text, pos+1, orig[pos])
+				}
+				pos++
+				remOld--
+			case '+':
+				if remNew == 0 {
+					return fail(i, "added line exceeds hunk header counts")
+				}
+				out = append(out, text)
+				remNew--
+			default:
+				return fail(i, "unexpected line %q inside a hunk (%d original and %d new lines still expected)", line, remOld, remNew)
+			}
+			prev = kind
+			i++
+		}
 	}
 
-	// Copy any remaining lines from original
-	for originalLineNum < len(lines) {
-		result = append(result, lines[originalLineNum])
-		originalLineNum++
+	if !seenHunk {
+		return originalContent, ErrNoHunks
 	}
 
-	modified := strings.Join(result, "\n")
+	out = append(out, orig[pos:]...)
+	if newLacksEOL && newEndsAt != len(out) {
+		return originalContent, errors.New("diff marks a line as lacking a final newline, but it is not the last line of the result")
+	}
+	if len(out) == 0 {
+		return "", nil
+	}
 
-	// A trailing newline in the original survives the steps above as a final
-	// empty element of lines, so the result already carries the original's
-	// ending. Only adjust it when a marker says the diff changes it; without
-	// a marker the original's ending is kept as is.
+	// Without a marker the original's ending is kept as is (an empty
+	// original has none, so the new last line gets the conventional one).
+	newEOL := origEOL || originalContent == ""
+	if originalLacksEOL {
+		newEOL = true
+	}
 	if newLacksEOL {
-		modified = strings.TrimSuffix(modified, "\n")
-	} else if originalLacksEOL && !strings.HasSuffix(modified, "\n") {
+		newEOL = false
+	}
+
+	modified := strings.Join(out, "\n")
+	if newEOL {
 		modified += "\n"
 	}
-
 	return modified, nil
+}
+
+// hunkHeader holds the parsed numbers of a "@@ -l,s +l,s @@" line; omitted
+// counts default to 1.
+type hunkHeader struct {
+	oldStart, oldCount, newStart, newCount int
+}
+
+// parseHunkHeader parses a hunk header that starts at the beginning of line.
+func parseHunkHeader(line string) (hunkHeader, bool) {
+	loc := hunkHeaderRegexp.FindStringSubmatchIndex(line)
+	if loc == nil || loc[0] != 0 {
+		return hunkHeader{}, false
+	}
+	group := func(n int) (int, bool) {
+		if loc[2*n] < 0 {
+			return 1, true
+		}
+		v, err := strconv.Atoi(line[loc[2*n]:loc[2*n+1]])
+		return v, err == nil
+	}
+	var h hunkHeader
+	var ok1, ok2, ok3, ok4 bool
+	h.oldStart, ok1 = group(1)
+	h.oldCount, ok2 = group(2)
+	h.newStart, ok3 = group(3)
+	h.newCount, ok4 = group(4)
+	return h, ok1 && ok2 && ok3 && ok4
+}
+
+// oldOffset is the number of original lines preceding the hunk (see
+// HunkStartOffset).
+func (h hunkHeader) oldOffset() int {
+	if h.oldCount == 0 {
+		return h.oldStart
+	}
+	if h.oldStart == 0 {
+		return 0
+	}
+	return h.oldStart - 1
 }
 
 // ShellQuote returns s wrapped in single quotes so that a POSIX shell treats
