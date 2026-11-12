@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cristianradulescu/php-diagls/internal/config"
@@ -39,7 +40,6 @@ const (
 // client. Keeping it narrow lets tests substitute a recording fake.
 type Conn interface {
 	Notify(ctx context.Context, method string, params interface{}) error
-	Close() error
 }
 
 // Server represents the Language Server Protocol (LSP) server
@@ -48,8 +48,13 @@ type Server struct {
 	serverConfig *config.Config
 
 	// exit is called when the server must terminate the process (no config
-	// at initialize). Overridable so tests can observe it.
+	// at initialize, or the client's exit notification). Overridable so
+	// tests can observe it.
 	exit func(code int)
+
+	// shutdownReceived records whether a shutdown request arrived, which
+	// decides the process exit code on exit (LSP spec: 0 if so, else 1).
+	shutdownReceived atomic.Bool
 
 	diagnosticsProviders []diagnostics.DiagnosticsProvider
 	formattingProviders  []formatting.FormattingProvider
@@ -341,14 +346,24 @@ func (s *Server) beginDiagnosticsRun(uri protocol.DocumentURI) (context.Context,
 
 func (s *Server) handleShutdown(ctx context.Context, reply jsonrpc2.Replier, _ jsonrpc2.Request) error {
 	log.Printf("%s%s Performing cleanup before shutdown", logging.LogTagLSP, logging.LogTagServer)
+	s.shutdownReceived.Store(true)
 
 	return reply(ctx, nil, nil)
 }
 
+// handleExit terminates the process directly, with code 0 if shutdown was
+// requested first and 1 otherwise, as the LSP spec requires. It doesn't close
+// the connection first: the read loop would then fail on the closed stdin and
+// main would report that as an error, racing this exit.
 func (s *Server) handleExit(_ context.Context, _ jsonrpc2.Replier, _ jsonrpc2.Request) error {
-	log.Printf("%s%s Exiting server", logging.LogTagLSP, logging.LogTagServer)
+	code := 1
+	if s.shutdownReceived.Load() {
+		code = 0
+	}
+	log.Printf("%s%s Exiting server with code %d", logging.LogTagLSP, logging.LogTagServer, code)
+	s.exit(code)
 
-	return s.conn.Close()
+	return nil
 }
 
 func (s *Server) showWindowMessage(ctx context.Context, messageType protocol.MessageType, message string) {

@@ -27,10 +27,9 @@ type notification struct {
 
 // fakeConn records every notification the server sends to the client.
 type fakeConn struct {
-	mu     sync.Mutex
-	sent   []notification
-	closed bool
-	wake   chan struct{}
+	mu   sync.Mutex
+	sent []notification
+	wake chan struct{}
 }
 
 func newFakeConn() *fakeConn {
@@ -45,13 +44,6 @@ func (c *fakeConn) Notify(_ context.Context, method string, params interface{}) 
 	case c.wake <- struct{}{}:
 	default:
 	}
-	return nil
-}
-
-func (c *fakeConn) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.closed = true
 	return nil
 }
 
@@ -741,18 +733,37 @@ func TestUnknownMethodIsAcknowledged(t *testing.T) {
 	}
 }
 
-func TestShutdownAndExit(t *testing.T) {
-	s, conn := newTestServer(t)
-	r := newReply()
-	call(t, s, protocol.MethodShutdown, struct{}{}, r)
-	if r.calls != 1 || r.err != nil {
-		t.Errorf("shutdown should reply, got calls=%d err=%v", r.calls, r.err)
-	}
-	notify(t, s, protocol.MethodExit, struct{}{})
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	if !conn.closed {
-		t.Error("exit should close the connection")
+// The LSP spec requires exit code 0 after a shutdown request and 1 otherwise.
+func TestExit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		shutdown bool
+		wantCode int
+	}{
+		{name: "after shutdown", shutdown: true, wantCode: 0},
+		{name: "without shutdown", shutdown: false, wantCode: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newTestServer(t)
+			exited := -1
+			s.exit = func(code int) { exited = code }
+
+			if tc.shutdown {
+				r := newReply()
+				call(t, s, protocol.MethodShutdown, struct{}{}, r)
+				if r.calls != 1 || r.err != nil {
+					t.Errorf("shutdown should reply, got calls=%d err=%v", r.calls, r.err)
+				}
+				if exited != -1 {
+					t.Fatalf("shutdown must not exit, got exit(%d)", exited)
+				}
+			}
+
+			notify(t, s, protocol.MethodExit, struct{}{})
+			if exited != tc.wantCode {
+				t.Errorf("expected exit(%d), got %d", tc.wantCode, exited)
+			}
+		})
 	}
 }
 

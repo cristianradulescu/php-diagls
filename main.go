@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"io"
 	"log"
@@ -46,8 +47,12 @@ func main() {
 	log.Printf("%s%s LSP server is running, waiting for requests...", logging.LogTagLSP, logging.LogTagMain)
 	<-conn.Done()
 
-	// Check for any errors that occurred during the connection's lifetime.
-	if err := conn.Err(); err != nil {
+	// A clean shutdown never gets here: the exit notification terminates the
+	// process from the server. Stdin reaching EOF means the client went away,
+	// which isn't an error; anything else is.
+	if err := conn.Err(); errors.Is(err, io.EOF) {
+		log.Printf("%s%s Client closed the connection", logging.LogTagLSP, logging.LogTagMain)
+	} else if err != nil {
 		log.Fatalf("%s%s LSP server stopped with error: %v", logging.LogTagLSP, logging.LogTagMain, err)
 	}
 
