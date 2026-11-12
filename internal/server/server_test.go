@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -512,10 +513,13 @@ func TestCollectDiagnostics_MergesProvidersAndReportsErrors(t *testing.T) {
 		}},
 	)
 
-	diags := s.collectDiagnostics(context.Background(), "/p/src/a.php")
+	diags, timedOut := s.collectDiagnostics(context.Background(), "/p/src/a.php")
 
 	if len(diags) != 2 {
 		t.Errorf("partial results should be kept, got %d diagnostics", len(diags))
+	}
+	if len(timedOut) != 0 {
+		t.Errorf("no provider should count as timed out without a deadline, got %v", timedOut)
 	}
 	msgs := conn.messages()
 	if len(msgs) != 1 || !strings.Contains(msgs[0], "partial") || !strings.Contains(msgs[0], "config broken") {
@@ -530,10 +534,225 @@ func TestCollectDiagnostics_SilentOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	s.collectDiagnostics(ctx, "/p/src/a.php")
+	_, timedOut := s.collectDiagnostics(ctx, "/p/src/a.php")
 
 	if msgs := conn.messages(); len(msgs) != 0 {
 		t.Errorf("cancelled runs must not nag the user, got %v", msgs)
+	}
+	if len(timedOut) != 0 {
+		t.Errorf("a cancelled run is not a timeout, got %v", timedOut)
+	}
+}
+
+func TestProviderTimedOut(t *testing.T) {
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	nearDeadline, cancelNear := context.WithTimeout(context.Background(), diagnosticsDeadlineGrace/2)
+	defer cancelNear()
+	farDeadline, cancelFar := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelFar()
+	cancelled, cancel := context.WithTimeout(context.Background(), time.Hour)
+	cancel()
+
+	exit124 := errors.New("phpstan produced no report (exit 124): ")
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{name: "deadline passed, wrapped ctx error", ctx: expired, err: fmt.Errorf("running phpstan: command cancelled: %w", context.DeadlineExceeded), want: true},
+		{name: "deadline passed, partial results without error", ctx: expired, err: nil, want: true},
+		{name: "deadline passed, joined errors", ctx: expired, err: errors.Join(nil, fmt.Errorf("running mago lint: %w", context.DeadlineExceeded)), want: true},
+		{name: "container timeout just before our deadline", ctx: nearDeadline, err: exit124, want: true},
+		{name: "real failure well before the deadline", ctx: farDeadline, err: exit124, want: false},
+		{name: "success well before the deadline", ctx: farDeadline, err: nil, want: false},
+		{name: "no deadline", ctx: context.Background(), err: exit124, want: false},
+		{name: "cancelled by us", ctx: cancelled, err: fmt.Errorf("command cancelled: %w", context.Canceled), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := providerTimedOut(tc.ctx, tc.err); got != tc.want {
+				t.Errorf("providerTimedOut = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// blockUntilDone simulates a tool that is still running when the run's
+// context ends, returning the way RunCommandInContainer-based providers do.
+func blockUntilDone(ctx context.Context) ([]protocol.Diagnostic, error) {
+	<-ctx.Done()
+	return []protocol.Diagnostic{}, fmt.Errorf("running tool: command cancelled: %w", ctx.Err())
+}
+
+func TestRunDiagnostics_TimeoutKeepsPreviousDiagnosticsAndWarnsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// slow is how the timed-out provider behaves once it starts timing out.
+		slow func(ctx context.Context) ([]protocol.Diagnostic, error)
+	}{
+		{name: "wrapped deadline error", slow: blockUntilDone},
+		{name: "partial results without error", slow: func(ctx context.Context) ([]protocol.Diagnostic, error) {
+			<-ctx.Done()
+			return []protocol.Diagnostic{diag(9, "partial")}, nil
+		}},
+		{name: "container timeout exit 124 before our deadline", slow: func(context.Context) ([]protocol.Diagnostic, error) {
+			// The test timeout is far below diagnosticsDeadlineGrace, so an
+			// immediate failure lands inside the grace window.
+			return []protocol.Diagnostic{}, errors.New("phpstan produced no report (exit 124): ")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uri := fileURI(t.TempDir(), "a.php")
+			var mu sync.Mutex
+			slow := false
+			setSlow := func(v bool) { mu.Lock(); slow = v; mu.Unlock() }
+			isSlow := func() bool { mu.Lock(); defer mu.Unlock(); return slow }
+
+			s, conn := newTestServer(t,
+				&fakeProvider{id: "fast", analyze: func(context.Context, string) ([]protocol.Diagnostic, error) {
+					return []protocol.Diagnostic{diag(1, "fast")}, nil
+				}},
+				&fakeProvider{id: "phpstan", analyze: func(ctx context.Context, _ string) ([]protocol.Diagnostic, error) {
+					if isSlow() {
+						return tc.slow(ctx)
+					}
+					return []protocol.Diagnostic{diag(2, "stan")}, nil
+				}},
+			)
+			s.diagnosticsTimeout = 50 * time.Millisecond
+
+			// A good run publishes both providers' diagnostics.
+			s.scheduleDiagnosticsPriority(uri)
+			conn.waitFor(t, 3*time.Second, func() bool { return len(conn.published(uri)) == 1 })
+			if n := len(conn.published(uri)[0].Diagnostics); n != 2 {
+				t.Fatalf("expected 2 diagnostics from the good run, got %d", n)
+			}
+
+			// phpstan times out: one warning, and no publish that would replace
+			// the previous diagnostics with only the fast provider's.
+			setSlow(true)
+			s.scheduleDiagnosticsPriority(uri)
+			conn.waitFor(t, 3*time.Second, func() bool { return len(conn.messages()) == 1 })
+			msg := conn.messages()[0]
+			if !strings.Contains(msg, "phpstan") || !strings.Contains(msg, "timed out") || strings.Contains(msg, "fast") {
+				t.Errorf("expected a timeout warning naming only phpstan, got %q", msg)
+			}
+			if typ := conn.notifications(protocol.MethodWindowShowMessage)[0].params.(*protocol.ShowMessageParams).Type; typ != protocol.MessageTypeWarning {
+				t.Errorf("expected a warning, got message type %v", typ)
+			}
+
+			// Repeating the same timeout (e.g. on every save) stays quiet.
+			s.scheduleDiagnosticsPriority(uri)
+			time.Sleep(4 * s.diagnosticsTimeout)
+			if msgs := conn.messages(); len(msgs) != 1 {
+				t.Errorf("a repeated timeout should not be re-reported, got %v", msgs)
+			}
+			if n := len(conn.published(uri)); n != 1 {
+				t.Errorf("timed-out runs must not publish, got %d publishes", n)
+			}
+
+			// Once phpstan finishes in time again, results publish as usual and
+			// a later timeout is reported afresh.
+			setSlow(false)
+			s.scheduleDiagnosticsPriority(uri)
+			conn.waitFor(t, 3*time.Second, func() bool { return len(conn.published(uri)) == 2 })
+			setSlow(true)
+			s.scheduleDiagnosticsPriority(uri)
+			conn.waitFor(t, 3*time.Second, func() bool { return len(conn.messages()) == 2 })
+			if n := len(conn.published(uri)); n != 2 {
+				t.Errorf("expected no publish from the second timeout, got %d publishes", n)
+			}
+		})
+	}
+}
+
+func TestRunDiagnostics_SeveralProvidersTimingOutGiveOneMessage(t *testing.T) {
+	uri := fileURI(t.TempDir(), "a.php")
+	slow := func(ctx context.Context, _ string) ([]protocol.Diagnostic, error) { return blockUntilDone(ctx) }
+	s, conn := newTestServer(t,
+		&fakeProvider{id: "phpstan", analyze: slow},
+		&fakeProvider{id: "php-cs-fixer", analyze: slow},
+	)
+	s.diagnosticsTimeout = 50 * time.Millisecond
+
+	s.scheduleDiagnosticsPriority(uri)
+	conn.waitFor(t, 3*time.Second, func() bool { return len(conn.messages()) >= 1 })
+	time.Sleep(100 * time.Millisecond)
+
+	msgs := conn.messages()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "php-cs-fixer, phpstan") {
+		t.Errorf("expected one message naming both providers, got %v", msgs)
+	}
+	if n := len(conn.published(uri)); n != 0 {
+		t.Errorf("expected no publish, got %d", n)
+	}
+}
+
+func TestRunDiagnostics_CancelledRunIsSilent(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		interrupt func(s *Server, uri protocol.DocumentURI)
+		// wantPubs are the expected published messages, in order (empty
+		// string for an empty publish).
+		wantPubs []string
+	}{
+		{
+			name:      "superseded by a newer run",
+			interrupt: func(s *Server, uri protocol.DocumentURI) { s.scheduleDiagnosticsPriority(uri) },
+			wantPubs:  []string{"fresh"},
+		},
+		{
+			name: "document closed",
+			interrupt: func(s *Server, uri protocol.DocumentURI) {
+				notify(t, s, protocol.MethodTextDocumentDidClose, protocol.DidCloseTextDocumentParams{
+					TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+				})
+			},
+			wantPubs: []string{""},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uri := fileURI(t.TempDir(), "a.php")
+			var mu sync.Mutex
+			calls := 0
+			s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ string) ([]protocol.Diagnostic, error) {
+				mu.Lock()
+				calls++
+				n := calls
+				mu.Unlock()
+				if n == 1 {
+					return blockUntilDone(ctx)
+				}
+				return []protocol.Diagnostic{diag(0, "fresh")}, nil
+			}})
+			// Even with a short timeout, the cancellation lands first.
+			s.diagnosticsTimeout = 2 * time.Second
+
+			s.scheduleDiagnosticsPriority(uri)
+			conn.waitFor(t, 3*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return calls == 1 })
+			tc.interrupt(s, uri)
+
+			conn.waitFor(t, 3*time.Second, func() bool { return len(conn.published(uri)) >= len(tc.wantPubs) })
+			time.Sleep(100 * time.Millisecond)
+
+			if msgs := conn.messages(); len(msgs) != 0 {
+				t.Errorf("a run we cancelled must not message the user, got %v", msgs)
+			}
+			pubs := conn.published(uri)
+			if len(pubs) != len(tc.wantPubs) {
+				t.Fatalf("expected %d publishes, got %+v", len(tc.wantPubs), pubs)
+			}
+			for i, want := range tc.wantPubs {
+				got := ""
+				if len(pubs[i].Diagnostics) > 0 {
+					got = pubs[i].Diagnostics[0].Message
+				}
+				if got != want {
+					t.Errorf("publish %d: got %q, want %q", i, got, want)
+				}
+			}
+		})
 	}
 }
 
@@ -543,7 +762,7 @@ func TestCollectDiagnostics_SkipsIgnoredDirs(t *testing.T) {
 		return nil, nil
 	}})
 	for _, p := range []string{"/p/vendor/x.php", "/p/var/cache/y.php"} {
-		if got := s.collectDiagnostics(context.Background(), p); len(got) != 0 {
+		if got, _ := s.collectDiagnostics(context.Background(), p); len(got) != 0 {
 			t.Errorf("%s: expected no diagnostics", p)
 		}
 	}

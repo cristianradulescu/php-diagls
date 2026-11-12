@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +30,15 @@ const (
 	// the default formatting timeout, so a wedged docker exec can't leak a
 	// goroutine/process for the life of the session.
 	diagnosticsTimeout = 30 * time.Second
+
+	// diagnosticsDeadlineGrace is how close to (or past) the run's deadline a
+	// provider failure counts as the timeout itself. RunCommandInContainer
+	// also wraps each command in the container's `timeout` (rounded up to
+	// whole seconds), which can win the race against our own deadline timer
+	// (scheduler delay, host/VM clock skew) and kill the tool with exit 124;
+	// the provider then reports an ordinary failure ("produced no report
+	// (exit 124)") while ctx.Err() may still be nil.
+	diagnosticsDeadlineGrace = time.Second
 
 	// maxConcurrentAnalyses caps how many files are analyzed at once across
 	// the whole server. Each analysis can fan out into several docker execs,
@@ -71,6 +82,16 @@ type Server struct {
 
 	// analysisSem bounds concurrent runDiagnostics calls (see maxConcurrentAnalyses).
 	analysisSem chan struct{}
+
+	// diagnosticsTimeout bounds each analysis run; defaults to the
+	// diagnosticsTimeout constant, a field only so tests can shorten it.
+	diagnosticsTimeout time.Duration
+
+	// timeoutReported holds the names of providers whose timeout the user
+	// has already been told about, until they next finish in time (see
+	// reportDiagnosticsTimeout). Keyed by provider, so it stays bounded.
+	timeoutMu       sync.Mutex
+	timeoutReported map[string]bool
 }
 
 // New creates a new LSP server instance
@@ -84,6 +105,9 @@ func New(conn Conn) *Server {
 		diagGen:      make(map[protocol.DocumentURI]uint64),
 		diagCancel:   make(map[protocol.DocumentURI]context.CancelFunc),
 		analysisSem:  make(chan struct{}, maxConcurrentAnalyses),
+
+		diagnosticsTimeout: diagnosticsTimeout,
+		timeoutReported:    make(map[string]bool),
 	}
 
 	return s
@@ -325,7 +349,7 @@ func (s *Server) cancelScheduledDiagnostics(uri protocol.DocumentURI) {
 
 // beginDiagnosticsRun cancels any diagnostics analysis already in flight for
 // uri (a superseded generation) and returns a context bounded by
-// diagnosticsTimeout for the new run, so a wedged docker exec can't outlive
+// s.diagnosticsTimeout for the new run, so a wedged docker exec can't outlive
 // the analysis it belongs to.
 func (s *Server) beginDiagnosticsRun(uri protocol.DocumentURI) (context.Context, context.CancelFunc) {
 	s.diagMu.Lock()
@@ -335,7 +359,7 @@ func (s *Server) beginDiagnosticsRun(uri protocol.DocumentURI) (context.Context,
 		cancel()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), diagnosticsTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), s.diagnosticsTimeout)
 	if s.diagCancel == nil {
 		s.diagCancel = make(map[protocol.DocumentURI]context.CancelFunc)
 	}
@@ -430,6 +454,12 @@ func (s *Server) scheduleDiagnostics(uri protocol.DocumentURI) {
 // generation than gen has been scheduled for it in the meantime. It waits
 // for a slot in analysisSem first, so a burst of scheduled files is worked
 // through at most maxConcurrentAnalyses at a time.
+//
+// If any provider timed out, nothing is published for uri: providers'
+// results are merged into one publish per file, so publishing what did
+// finish would also erase the timed-out providers' previous diagnostics and
+// make the file look cleaner than it is. The client keeps showing the last
+// complete result and the user is warned instead.
 func (s *Server) runDiagnostics(uri protocol.DocumentURI, gen uint64) {
 	// Wait for a slot before starting the timed run, so time spent queued
 	// behind other files doesn't eat into this file's diagnosticsTimeout.
@@ -445,9 +475,15 @@ func (s *Server) runDiagnostics(uri protocol.DocumentURI, gen uint64) {
 	ctx, cancel := s.beginDiagnosticsRun(uri)
 	defer cancel()
 
-	diags := s.collectDiagnostics(ctx, utils.URIToPath(uri))
+	filePath := utils.URIToPath(uri)
+	diags, timedOut := s.collectDiagnostics(ctx, filePath)
 
 	if !s.isCurrentGeneration(uri, gen) {
+		return
+	}
+
+	if len(timedOut) > 0 {
+		s.reportDiagnosticsTimeout(filePath, timedOut)
 		return
 	}
 
@@ -590,19 +626,25 @@ func (s *Server) loadDiagnosticsProviders() []diagnostics.DiagnosticsProvider {
 	return s.diagnosticsProviders
 }
 
-func (s *Server) collectDiagnostics(ctx context.Context, filePath string) []protocol.Diagnostic {
+// collectDiagnostics runs every provider on filePath concurrently under ctx
+// and merges their diagnostics. It also returns the names of providers that
+// were cut short by ctx's deadline (sorted); their partial results are
+// dropped and they are not reported as failures here, since the caller
+// decides what a timeout means for the file.
+func (s *Server) collectDiagnostics(ctx context.Context, filePath string) ([]protocol.Diagnostic, []string) {
 	var diagnostics []protocol.Diagnostic
+	var timedOut []string
 
 	ignoredDirs := []string{"/vendor/", "/var/cache/"}
 	for _, dir := range ignoredDirs {
 		if strings.Contains(filePath, dir) {
-			return diagnostics
+			return diagnostics, nil
 		}
 	}
 
 	providers := s.loadDiagnosticsProviders()
 	if len(providers) == 0 {
-		return diagnostics
+		return diagnostics, nil
 	}
 
 	var wg sync.WaitGroup
@@ -615,10 +657,20 @@ func (s *Server) collectDiagnostics(ctx context.Context, filePath string) []prot
 			defer wg.Done()
 
 			providerDiagnostics, err := p.Analyze(ctx, filePath)
-			if err != nil {
-				// Don't nag about work we cancelled ourselves (superseded run,
-				// closed document); only real tool failures reach the user.
-				if ctx.Err() == nil {
+
+			switch {
+			case providerTimedOut(ctx, err):
+				log.Printf("%s%s Diagnostics provider %s timed out on %s: %v", logging.LogTagLSP, logging.LogTagServer, p.Name(), filePath, err)
+				mu.Lock()
+				timedOut = append(timedOut, p.Name())
+				mu.Unlock()
+				return
+			case ctx.Err() != nil:
+				// Cancelled by us (superseded run, closed document): stay
+				// silent; the caller discards the result.
+			default:
+				s.clearTimeoutReported(p.Name())
+				if err != nil {
 					s.showWindowMessage(ctx, protocol.MessageTypeError, fmt.Sprintf("Diagnostics provider %s failed: %v", p.Name(), err))
 				}
 				// Fall through: a provider may return partial results with its error.
@@ -631,7 +683,71 @@ func (s *Server) collectDiagnostics(ctx context.Context, filePath string) []prot
 	}
 	wg.Wait()
 
-	return diagnostics
+	sort.Strings(timedOut)
+	return diagnostics, timedOut
+}
+
+// providerTimedOut reports whether a provider's Analyze, which returned err
+// under ctx, was cut short by ctx's deadline rather than finishing or being
+// cancelled by us. Providers surface a timeout in different ways: a wrapped
+// context.DeadlineExceeded ("command cancelled: ..."), partial results with no
+// error (php-cs-fixer's per-rule passes only log their failures), or - when the
+// container-side `timeout` wins the race against our deadline - an ordinary
+// tool failure such as exit 124 just before the deadline.
+func providerTimedOut(ctx context.Context, err error) bool {
+	ctxErr := ctx.Err()
+	switch {
+	case errors.Is(ctxErr, context.Canceled):
+		return false
+	case errors.Is(ctxErr, context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+		return true
+	case err != nil:
+		deadline, ok := ctx.Deadline()
+		return ok && time.Until(deadline) < diagnosticsDeadlineGrace
+	default:
+		return false
+	}
+}
+
+// reportDiagnosticsTimeout warns the user that providers timed out on
+// filePath and that its diagnostics were left as they were. Each provider is
+// reported once until it next finishes within the timeout, so a consistently
+// slow tool doesn't raise a message on every save, or for every file of a
+// bulk re-analysis such as after a branch switch.
+func (s *Server) reportDiagnosticsTimeout(filePath string, providers []string) {
+	s.timeoutMu.Lock()
+	var unreported []string
+	for _, name := range providers {
+		if !s.timeoutReported[name] {
+			s.timeoutReported[name] = true
+			unreported = append(unreported, name)
+		}
+	}
+	s.timeoutMu.Unlock()
+
+	if len(unreported) == 0 {
+		return
+	}
+
+	displayPath := filePath
+	if rel, err := filepath.Rel(utils.FindProjectRoot(filePath), filePath); err == nil {
+		displayPath = rel
+	}
+
+	subject, pronoun := "provider "+unreported[0], "it finishes"
+	if len(unreported) > 1 {
+		subject, pronoun = "providers "+strings.Join(unreported, ", "), "they finish"
+	}
+	s.showWindowMessage(context.Background(), protocol.MessageTypeWarning, fmt.Sprintf(
+		"Diagnostics %s timed out after %v on %s; the file's previous diagnostics were left unchanged. Further timeouts are not reported until %s in time again.",
+		subject, s.diagnosticsTimeout, displayPath, pronoun,
+	))
+}
+
+func (s *Server) clearTimeoutReported(provider string) {
+	s.timeoutMu.Lock()
+	defer s.timeoutMu.Unlock()
+	delete(s.timeoutReported, provider)
 }
 
 func (s *Server) loadFormattingProviders() []formatting.FormattingProvider {
