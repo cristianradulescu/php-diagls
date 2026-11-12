@@ -164,6 +164,12 @@ func ApplyUnifiedDiff(originalContent, diff string) (string, error) {
 	result := make([]string, 0, len(lines))
 	originalLineNum := 0
 
+	// "\ No newline at end of file" refers to the diff line right before it:
+	// after a '-' line the original lacks a final newline, after a '+' line
+	// the new content does, and after a context line both do.
+	var prevKind byte
+	originalLacksEOL, newLacksEOL := false, false
+
 	i := 0
 	for i < len(diffLines) {
 		line := diffLines[i]
@@ -211,7 +217,19 @@ func ApplyUnifiedDiff(originalContent, diff string) (string, error) {
 		case '+':
 			// Added line - add to result
 			result = append(result, line[1:])
+		case '\\':
+			// "\ No newline at end of file" marker for the preceding line
+			switch prevKind {
+			case '-':
+				originalLacksEOL = true
+			case '+':
+				newLacksEOL = true
+			case ' ':
+				originalLacksEOL = true
+				newLacksEOL = true
+			}
 		}
+		prevKind = line[0]
 
 		i++
 	}
@@ -222,7 +240,19 @@ func ApplyUnifiedDiff(originalContent, diff string) (string, error) {
 		originalLineNum++
 	}
 
-	return strings.Join(result, "\n"), nil
+	modified := strings.Join(result, "\n")
+
+	// A trailing newline in the original survives the steps above as a final
+	// empty element of lines, so the result already carries the original's
+	// ending. Only adjust it when a marker says the diff changes it; without
+	// a marker the original's ending is kept as is.
+	if newLacksEOL {
+		modified = strings.TrimSuffix(modified, "\n")
+	} else if originalLacksEOL && !strings.HasSuffix(modified, "\n") {
+		modified += "\n"
+	}
+
+	return modified, nil
 }
 
 // ShellQuote returns s wrapped in single quotes so that a POSIX shell treats

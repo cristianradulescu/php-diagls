@@ -293,6 +293,62 @@ new line 2
 			expected: "modified\n" + string(make([]byte, 10000)) + "\nshort",
 			wantErr:  false,
 		},
+		{
+			name:     "adding a final newline",
+			original: "<?php\necho 1;",
+			diff:     "--- Original\n+++ New\n@@ -1,2 +1,2 @@\n <?php\n-echo 1;\n\\ No newline at end of file\n+echo 1;",
+			expected: "<?php\necho 1;\n",
+			wantErr:  false,
+		},
+		{
+			name:     "adding a final newline with trailing diff newline",
+			original: "<?php\necho 1;",
+			diff:     "--- Original\n+++ New\n@@ -1,2 +1,2 @@\n <?php\n-echo 1;\n\\ No newline at end of file\n+echo 1;\n",
+			expected: "<?php\necho 1;\n",
+			wantErr:  false,
+		},
+		{
+			name:     "removing a final newline",
+			original: "<?php\necho 1;\n",
+			diff:     "--- Original\n+++ New\n@@ -1,2 +1,2 @@\n <?php\n-echo 1;\n+echo 1;\n\\ No newline at end of file",
+			expected: "<?php\necho 1;",
+			wantErr:  false,
+		},
+		{
+			name:     "last line changed, both sides lack a final newline",
+			original: "<?php\necho \"a\";",
+			diff:     "--- Original\n+++ New\n@@ -1,2 +1,2 @@\n <?php\n-echo \"a\";\n\\ No newline at end of file\n+echo 'a';\n\\ No newline at end of file",
+			expected: "<?php\necho 'a';",
+			wantErr:  false,
+		},
+		{
+			name:     "unchanged last line, both sides lack a final newline",
+			original: "<?php\necho \"a\";\necho 1;",
+			diff:     "--- Original\n+++ New\n@@ -1,3 +1,3 @@\n <?php\n-echo \"a\";\n+echo 'a';\n echo 1;\n\\ No newline at end of file",
+			expected: "<?php\necho 'a';\necho 1;",
+			wantErr:  false,
+		},
+		{
+			name:     "last line changed, both sides have a final newline",
+			original: "<?php\necho \"a\";\n",
+			diff:     "--- Original\n+++ New\n@@ -1,2 +1,2 @@\n <?php\n-echo \"a\";\n+echo 'a';",
+			expected: "<?php\necho 'a';\n",
+			wantErr:  false,
+		},
+		{
+			name:     "change in the middle of a file lacking a final newline",
+			original: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7",
+			diff:     "--- Original\n+++ New\n@@ -2,3 +2,3 @@\n line 2\n-line 3\n+line THREE\n line 4",
+			expected: "line 1\nline 2\nline THREE\nline 4\nline 5\nline 6\nline 7",
+			wantErr:  false,
+		},
+		{
+			name:     "change in the middle of a file with a final newline",
+			original: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n",
+			diff:     "--- Original\n+++ New\n@@ -2,3 +2,3 @@\n line 2\n-line 3\n+line THREE\n line 4",
+			expected: "line 1\nline 2\nline THREE\nline 4\nline 5\nline 6\nline 7\n",
+			wantErr:  false,
+		},
 	}
 
 	for _, tt := range tests {
