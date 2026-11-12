@@ -756,10 +756,61 @@ func TestShutdownAndExit(t *testing.T) {
 	}
 }
 
-func TestHandle_MalformedParamsReturnError(t *testing.T) {
-	s, _ := newTestServer(t)
-	req, _ := jsonrpc2.NewNotification(protocol.MethodTextDocumentDidOpen, json.RawMessage(`{"textDocument": 42}`))
-	if err := s.Handle(context.Background(), func(context.Context, interface{}, error) error { return nil }, req); err == nil {
-		t.Error("expected an unmarshal error")
+// Returning an error from Handle makes jsonrpc2 close the connection, so a
+// malformed message must never surface as one.
+func TestHandle_MalformedNotificationParamsAreIgnored(t *testing.T) {
+	for _, method := range []string{
+		protocol.MethodTextDocumentDidOpen,
+		protocol.MethodTextDocumentDidChange,
+		protocol.MethodTextDocumentDidSave,
+		protocol.MethodTextDocumentDidClose,
+		protocol.MethodWorkspaceDidChangeWatchedFiles,
+	} {
+		t.Run(method, func(t *testing.T) {
+			s, conn := newTestServer(t)
+			req, err := jsonrpc2.NewNotification(method, json.RawMessage(`{"textDocument":"oops","changes":"oops"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := newReply()
+			if err := s.Handle(context.Background(), r.fn, req); err != nil {
+				t.Errorf("Handle returned %v, want nil", err)
+			}
+			if r.calls != 0 {
+				t.Errorf("notifications must not be replied to, got %d replies", r.calls)
+			}
+			if n := len(conn.notifications(protocol.MethodTextDocumentPublishDiagnostics)); n != 0 {
+				t.Errorf("expected no publishes, got %d", n)
+			}
+		})
+	}
+}
+
+func TestHandle_MalformedRequestParamsReplyInvalidParams(t *testing.T) {
+	for _, method := range []string{
+		protocol.MethodInitialize,
+		protocol.MethodWorkspaceExecuteCommand,
+		protocol.MethodTextDocumentFormatting,
+	} {
+		t.Run(method, func(t *testing.T) {
+			s, _ := newTestServer(t)
+			req, err := jsonrpc2.NewCall(jsonrpc2.NewNumberID(1), method, json.RawMessage(`"oops"`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := newReply()
+			if err := s.Handle(context.Background(), r.fn, req); err != nil {
+				t.Errorf("Handle returned %v, want nil", err)
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.calls != 1 {
+				t.Fatalf("expected exactly one reply, got %d", r.calls)
+			}
+			var rpcErr *jsonrpc2.Error
+			if !errors.As(r.err, &rpcErr) || rpcErr.Code != jsonrpc2.InvalidParams {
+				t.Errorf("expected an InvalidParams error reply, got %v", r.err)
+			}
+		})
 	}
 }

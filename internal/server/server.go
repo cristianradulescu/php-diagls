@@ -116,6 +116,14 @@ func (s *Server) Handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc
 	}
 }
 
+// invalidParamsError builds the JSON-RPC InvalidParams error to reply with
+// when a request's params can't be decoded. Handlers must reply with it rather
+// than return it: jsonrpc2 treats any error returned from the handler as fatal
+// and closes the connection.
+func invalidParamsError(method string, err error) error {
+	return jsonrpc2.Errorf(jsonrpc2.InvalidParams, "invalid %s params: %v", method, err)
+}
+
 func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	log.Printf("%s%s Handling initialize request", logging.LogTagLSP, logging.LogTagServer)
 
@@ -123,7 +131,7 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
 		log.Printf("%s%s Error unmarshaling initialize params: %v", logging.LogTagLSP, logging.LogTagServer, err)
 
-		return err
+		return reply(ctx, nil, invalidParamsError(req.Method(), err))
 	}
 
 	// clientInfo is optional in the LSP spec; don't dereference it blindly.
@@ -175,7 +183,7 @@ func (s *Server) handleExecuteCommand(ctx context.Context, reply jsonrpc2.Replie
 	var params protocol.ExecuteCommandParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
 		log.Printf("%s%s Error unmarshaling executeCommand params: %v", logging.LogTagLSP, logging.LogTagServer, err)
-		return err
+		return reply(ctx, nil, invalidParamsError(req.Method(), err))
 	}
 
 	log.Printf("%s%s Executing command: %s", logging.LogTagLSP, logging.LogTagServer, params.Command)
@@ -200,7 +208,8 @@ func (s *Server) handleDidOpen(ctx context.Context, _ jsonrpc2.Replier, req json
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
 		log.Printf("%s%s Error unmarshaling %s params: %v", logging.LogTagLSP, logging.LogTagServer, req.Method(), err)
 
-		return err
+		// Notifications get no reply; returning err would make jsonrpc2 tear down the connection.
+		return nil
 	}
 
 	s.setDocumentContent(params.TextDocument.URI, params.TextDocument.Text)
@@ -214,7 +223,8 @@ func (s *Server) handleDidChange(ctx context.Context, _ jsonrpc2.Replier, req js
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
 		log.Printf("%s%s Error unmarshaling %s params: %v", logging.LogTagLSP, logging.LogTagServer, req.Method(), err)
 
-		return err
+		// Notifications get no reply; returning err would make jsonrpc2 tear down the connection.
+		return nil
 	}
 
 	if len(params.ContentChanges) > 0 {
@@ -233,7 +243,8 @@ func (s *Server) handleDidSave(ctx context.Context, _ jsonrpc2.Replier, req json
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
 		log.Printf("%s%s Error unmarshaling %s params: %v", logging.LogTagLSP, logging.LogTagServer, req.Method(), err)
 
-		return err
+		// Notifications get no reply; returning err would make jsonrpc2 tear down the connection.
+		return nil
 	}
 
 	if params.Text != "" {
@@ -250,7 +261,8 @@ func (s *Server) handleDidChangeWatchedFiles(ctx context.Context, _ jsonrpc2.Rep
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
 		log.Printf("%s%s Error unmarshaling %s params: %v", logging.LogTagLSP, logging.LogTagServer, req.Method(), err)
 
-		return err
+		// Notifications get no reply; returning err would make jsonrpc2 tear down the connection.
+		return nil
 	}
 
 	for _, change := range params.Changes {
@@ -272,7 +284,8 @@ func (s *Server) handleDidClose(ctx context.Context, _ jsonrpc2.Replier, req jso
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
 		log.Printf("%s%s Error unmarshaling %s params: %v", logging.LogTagLSP, logging.LogTagServer, req.Method(), err)
 
-		return err
+		// Notifications get no reply; returning err would make jsonrpc2 tear down the connection.
+		return nil
 	}
 
 	s.deleteDocumentContent(params.TextDocument.URI)
@@ -621,7 +634,7 @@ func (s *Server) handleDocumentFormatting(ctx context.Context, reply jsonrpc2.Re
 	var params protocol.DocumentFormattingParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
 		log.Printf("%s%s Error unmarshaling document formatting params: %v", logging.LogTagLSP, logging.LogTagServer, err)
-		return err
+		return reply(ctx, nil, invalidParamsError(req.Method(), err))
 	}
 
 	s.formatDocument(ctx, reply, params)
