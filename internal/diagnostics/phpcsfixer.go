@@ -93,17 +93,9 @@ func (dp *PhpCsFixer) Analyze(ctx context.Context, filePath string) ([]protocol.
 		// A single violated rule means file.Diff already is that rule's isolated
 		// diff, so the extra --rules pass below would just reproduce it.
 		if len(file.Rules) == 1 {
-			rule := file.Rules[0]
 			if file.Diff != "" {
-				for _, lineRange := range dp.parseDiffForDiagnostics(file.Diff) {
-					diagnostics = append(diagnostics, protocol.Diagnostic{
-						Range:    lineRange,
-						Severity: protocol.DiagnosticSeverityWarning,
-						Source:   dp.Name(),
-						Message:  dp.explainRule(ctx, rule),
-						Code:     rule,
-					})
-				}
+				rule := file.Rules[0]
+				diagnostics = append(diagnostics, dp.singleRuleDiagnostics(file.Diff, rule, dp.explainRule(ctx, rule))...)
 			} else {
 				log.Printf("No diff for file %s", file.Name)
 			}
@@ -114,7 +106,7 @@ func (dp *PhpCsFixer) Analyze(ctx context.Context, filePath string) ([]protocol.
 		// concurrently (bounded, so we don't fork one process per rule at
 		// once) instead of paying each one's PHP bootstrap serially.
 		rules := file.Rules
-		ruleDiagnostics := make([][]protocol.Diagnostic, len(rules))
+		results := make([]isolatedRuleResult, len(rules))
 		sem := make(chan struct{}, maxConcurrentRuleAnalyses)
 		var wg sync.WaitGroup
 
@@ -124,59 +116,236 @@ func (dp *PhpCsFixer) Analyze(ctx context.Context, filePath string) ([]protocol.
 			go func(i int, rule string) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				ruleDiagnostics[i] = dp.analyzeRule(ctx, relativeFilePath, rule)
+				results[i] = isolatedRuleResult{
+					Rule:        rule,
+					Description: dp.explainRule(ctx, rule),
+					Diff:        dp.isolateRule(ctx, relativeFilePath, rule),
+				}
 			}(i, rule)
 		}
 		wg.Wait()
 
-		for _, diags := range ruleDiagnostics {
-			diagnostics = append(diagnostics, diags...)
-		}
+		// Isolated-pass failures are only logged, not returned: every rule is
+		// still reported (see multiRuleDiagnostics), and a returned error
+		// would raise a window message on every save for a failure that is
+		// usually permanent (e.g. a custom fixer the isolated pass can't load).
+		diagnostics = append(diagnostics, dp.multiRuleDiagnostics(file.Diff, results)...)
 	}
 
 	return diagnostics, nil
 }
 
-// analyzeRule isolates the diagnostics for a single rule violated in
-// relativeFilePath by re-running php-cs-fixer restricted to that rule.
-func (dp *PhpCsFixer) analyzeRule(ctx context.Context, relativeFilePath string, rule string) []protocol.Diagnostic {
+// singleRuleDiagnostics attributes every change in diff to rule, for a file
+// whose only violated rule is rule (so diff already is its isolated diff).
+func (dp *PhpCsFixer) singleRuleDiagnostics(diff string, rule string, description string) []protocol.Diagnostic {
+	var diagnostics []protocol.Diagnostic
+	for _, lineRange := range dp.parseDiffForDiagnostics(diff) {
+		diagnostics = append(diagnostics, protocol.Diagnostic{
+			Range:    lineRange,
+			Severity: protocol.DiagnosticSeverityWarning,
+			Source:   dp.Name(),
+			Message:  description,
+			Code:     rule,
+		})
+	}
+	return diagnostics
+}
+
+// isolatedRuleResult is the outcome of one rule's isolated pass.
+type isolatedRuleResult struct {
+	Rule        string
+	Description string
+	// Diff is the rule's isolated diff; empty when the pass failed or
+	// changed nothing.
+	Diff string
+}
+
+// ruleIsolationCommand builds the per-rule pass for rule on relativeFilePath.
+//
+// php-cs-fixer rejects `--config` together with `--rules` ("Passing both
+// `--config` and `--rules` options is not allowed.", FixCommand::execute,
+// since 3.0), so the configured configFile can't be passed here. Without
+// --config the tool still auto-discovers .php-cs-fixer.php /
+// .php-cs-fixer.dist.php (file's directory, then cwd) and takes custom
+// fixers, indent and line ending from it; --rules only replaces its rules,
+// and with their default options. Risky rules are allowed explicitly
+// (harmless in a dry run; the rule already ran in the first pass, so risky
+// was allowed there), and the cache is off: these one-off rule sets have a
+// different cache signature, so each pass would otherwise replace the
+// project's .php-cs-fixer.cache (dry runs still write it).
+func (dp *PhpCsFixer) ruleIsolationCommand(relativeFilePath string, rule string) string {
+	return fmt.Sprintf(
+		"%s fix %s --dry-run --diff --verbose --format json --using-cache=no --allow-risky=yes --rules %s",
+		utils.ShellQuote(dp.config.Path), utils.ShellQuote(relativeFilePath), utils.ShellQuote(rule),
+	)
+}
+
+// isolateRule re-runs php-cs-fixer on relativeFilePath restricted to rule and
+// returns that rule's diff, or "" if the pass failed or changed nothing.
+func (dp *PhpCsFixer) isolateRule(ctx context.Context, relativeFilePath string, rule string) string {
+	result := container.RunCommandInContainer(ctx, dp.config.Container, dp.ruleIsolationCommand(relativeFilePath, rule))
+	if result.Err != nil {
+		log.Printf("php-cs-fixer: isolated pass for rule %s failed: %v", rule, result.Err)
+		return ""
+	}
+
+	var report PhpCsFixerOutputResult
+	if err := json.Unmarshal(result.Stdout, &report); err != nil {
+		log.Printf("php-cs-fixer: isolated pass for rule %s produced no report (exit %d): %s", rule, result.ExitCode, utils.SummarizeOutput(result.Stderr, result.Stdout))
+		return ""
+	}
+
+	var diff strings.Builder
+	for _, file := range report.Files {
+		diff.WriteString(file.Diff)
+	}
+	if diff.Len() == 0 {
+		log.Printf("php-cs-fixer: isolated pass for rule %s changed nothing (configured rule options are not carried over)", rule)
+	}
+	return diff.String()
+}
+
+// multiRuleDiagnostics builds the diagnostics for a file the first pass
+// reported several violated rules for, from that pass's combinedDiff and each
+// rule's isolated pass.
+//
+// The isolated passes run each rule with its default options, so their
+// ranges are kept only on lines combinedDiff (the user's real configuration)
+// also changes. A rule left with no ranges is never dropped: it falls back
+// to the combined diff's changed ranges that no isolated rule claimed, or to
+// the first changed range when every line is already claimed. Unresolved
+// rules share one diagnostic per fallback range rather than one each, as
+// which of them changes which line is unknown.
+func (dp *PhpCsFixer) multiRuleDiagnostics(combinedDiff string, results []isolatedRuleResult) []protocol.Diagnostic {
 	var diagnostics []protocol.Diagnostic
 
-	ruleResult := container.RunCommandInContainer(
-		ctx,
-		dp.config.Container,
-		fmt.Sprintf("%s fix %s --dry-run --diff --verbose --format json --rules %s", utils.ShellQuote(dp.config.Path), utils.ShellQuote(relativeFilePath), utils.ShellQuote(rule)),
-	)
+	changed := changedOriginalLines(combinedDiff)
+	claimed := make(map[uint32]bool)
+	var unresolved []isolatedRuleResult
 
-	if ruleResult.Err != nil {
-		log.Printf("Error running php-cs-fixer for rule %s: %v", rule, ruleResult.Err)
-		return diagnostics
-	}
-
-	var ruleAnalysisResult PhpCsFixerOutputResult
-	if err := json.Unmarshal(ruleResult.Stdout, &ruleAnalysisResult); err != nil {
-		log.Printf("Unmarshall err: %s", err)
-		return diagnostics
-	}
-
-	for _, file := range ruleAnalysisResult.Files {
-		if file.Diff == "" {
-			log.Printf("No diff for file %s", file.Name)
-			continue
-		}
-
-		for _, lineRange := range dp.parseDiffForDiagnostics(file.Diff) {
+	for _, result := range results {
+		found := false
+		for _, lineRange := range dp.parseDiffForDiagnostics(result.Diff) {
+			if !changed[lineRange.Start.Line] {
+				continue
+			}
+			found = true
+			claimed[lineRange.Start.Line] = true
 			diagnostics = append(diagnostics, protocol.Diagnostic{
 				Range:    lineRange,
 				Severity: protocol.DiagnosticSeverityWarning,
 				Source:   dp.Name(),
-				Message:  dp.explainRule(ctx, rule),
-				Code:     rule,
+				Message:  result.Description,
+				Code:     result.Rule,
 			})
+		}
+		if !found {
+			unresolved = append(unresolved, result)
 		}
 	}
 
+	if len(unresolved) == 0 {
+		return diagnostics
+	}
+
+	combinedRanges := dp.parseDiffForDiagnostics(combinedDiff)
+	var fallbackRanges []protocol.Range
+	for _, lineRange := range combinedRanges {
+		if !claimed[lineRange.Start.Line] {
+			fallbackRanges = append(fallbackRanges, lineRange)
+		}
+	}
+	if len(fallbackRanges) == 0 {
+		if len(combinedRanges) > 0 {
+			fallbackRanges = combinedRanges[:1]
+		} else {
+			fallbackRanges = []protocol.Range{{}}
+		}
+	}
+
+	code, message := fallbackCodeAndMessage(unresolved)
+	for _, lineRange := range fallbackRanges {
+		diagnostics = append(diagnostics, protocol.Diagnostic{
+			Range:    lineRange,
+			Severity: protocol.DiagnosticSeverityWarning,
+			Source:   dp.Name(),
+			Message:  message,
+			Code:     code,
+		})
+	}
+
 	return diagnostics
+}
+
+// fallbackCodeAndMessage describes the rules whose changes could not be
+// isolated, for diagnostics placed on the combined diff instead.
+func fallbackCodeAndMessage(unresolved []isolatedRuleResult) (string, string) {
+	const note = "Location approximate: php-cs-fixer could not isolate"
+	if len(unresolved) == 1 {
+		r := unresolved[0]
+		return r.Rule, r.Description + "\n(" + note + " this rule's changes.)"
+	}
+
+	names := make([]string, len(unresolved))
+	lines := []string{note + " which of these rules changes this line:"}
+	for i, r := range unresolved {
+		names[i] = r.Rule
+		if r.Description == "" || r.Description == r.Rule {
+			lines = append(lines, "- "+r.Rule)
+		} else {
+			lines = append(lines, "- "+r.Rule+": "+r.Description)
+		}
+	}
+	return strings.Join(names, ", "), strings.Join(lines, "\n")
+}
+
+// changedOriginalLines returns the original-file lines a unified diff
+// touches: every removed line, plus the insertion point of each added line
+// that doesn't replace a removed one. parseDiffForDiagnostics drops such an
+// insertion when it follows a removal, but an isolated pass that makes only
+// that insertion reports it there.
+func changedOriginalLines(diff string) map[uint32]bool {
+	changed := make(map[uint32]bool)
+	originalLineNum, inHunk := 0, false
+	// Removed/added line counts of the current -/+ block.
+	removed, added := 0, 0
+
+	for _, line := range strings.Split(diff, "\n") {
+		if !inHunk && (strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++")) {
+			continue
+		}
+		if strings.HasPrefix(line, "@@") {
+			inHunk = true
+			if offset, ok := utils.HunkStartOffset(line); ok {
+				originalLineNum = offset
+			}
+			removed, added = 0, 0
+			continue
+		}
+		if len(line) == 0 {
+			continue
+		}
+
+		switch line[0] {
+		case '-':
+			if added > 0 {
+				removed, added = 0, 0
+			}
+			removed++
+			changed[uint32(originalLineNum)] = true
+			originalLineNum++
+		case '+':
+			added++
+			if added > removed {
+				changed[uint32(originalLineNum)] = true
+			}
+		case ' ':
+			removed, added = 0, 0
+			originalLineNum++
+		}
+	}
+
+	return changed
 }
 
 func NewPhpCsFixer(providerConfig config.DiagnosticsProvider) *PhpCsFixer {

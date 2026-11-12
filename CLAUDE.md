@@ -47,11 +47,19 @@ the schema).
   consulted. Use each provider's `excludePaths` field in `.php-diagls.json`
   (checked via `utils.IsPathExcluded`, wired into every provider's
   `Analyze`) to replicate exclusions instead.
-- **php-cs-fixer diagnostics run 2 docker execs per detected rule**: one
-  `fix --dry-run` pass to find which rules are violated, then one more
-  `fix --dry-run --rules <rule>` per violated rule to isolate its diff. This
-  is intentionally how per-rule diagnostic ranges/messages are produced —
-  it's not accidental N+1, but be aware it's not cheap.
+- **php-cs-fixer diagnostics run 2 docker execs per detected rule** (when
+  more than one rule is violated): one `fix --dry-run` pass to find which
+  rules are violated, then one `fix --dry-run --rules <rule>` per violated
+  rule to isolate its diff. This is intentionally how per-rule diagnostic
+  ranges/messages are produced — it's not accidental N+1, but be aware it's
+  not cheap. The isolated pass is only approximate: php-cs-fixer rejects
+  `--config` with `--rules` (so it auto-discovers `.php-cs-fixer(.dist).php`
+  instead of using `configFile`), and `--rules` runs the rule with default
+  options. So isolated ranges are kept only on lines the first pass also
+  changes, and a rule left without ranges falls back to the first pass's
+  unclaimed changed lines (`multiRuleDiagnostics`) rather than being dropped.
+  The isolated pass uses `--using-cache=no` (dry runs still rewrite the cache)
+  and `--allow-risky=yes`.
 - **Formatting never writes files.** `Format()` pipes content via stdin
   (`fix - --diff`), gets a unified diff back, and applies it locally with
   `utils.ApplyUnifiedDiff` (in `internal/utils`). Exit code `8` from
