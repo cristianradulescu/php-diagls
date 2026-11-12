@@ -349,6 +349,62 @@ new line 2
 			expected: "line 1\nline 2\nline THREE\nline 4\nline 5\nline 6\nline 7\n",
 			wantErr:  false,
 		},
+		{
+			name:     "hunk header without counts",
+			original: "a\nb\nc\n",
+			diff:     "@@ -3 +3 @@\n-c\n+C",
+			expected: "a\nb\nC\n",
+			wantErr:  false,
+		},
+		{
+			name:     "hunk header without old count",
+			original: "a\nb\nc\n",
+			diff:     "--- Original\n+++ New\n@@ -3 +3,2 @@\n-c\n+C\n+D",
+			expected: "a\nb\nC\nD\n",
+			wantErr:  false,
+		},
+		{
+			name:     "hunk header without new count",
+			original: "a\nb\nc\nd\n",
+			diff:     "--- Original\n+++ New\n@@ -3,2 +3 @@\n-c\n-d\n+CD",
+			expected: "a\nb\nCD\n",
+			wantErr:  false,
+		},
+		{
+			name:     "later hunk header without counts",
+			original: "a\nb\nc\nd\ne\n",
+			diff:     "--- Original\n+++ New\n@@ -1,2 +1,2 @@\n-a\n+A\n b\n@@ -5 +5 @@\n-e\n+E",
+			expected: "A\nb\nc\nd\nE\n",
+			wantErr:  false,
+		},
+		{
+			name:     "pure insertion goes after the named original line",
+			original: "a\nb\nc\n",
+			diff:     "--- Original\n+++ New\n@@ -2,0 +3 @@\n+inserted",
+			expected: "a\nb\ninserted\nc\n",
+			wantErr:  false,
+		},
+		{
+			name:     "added line starting with ++ is content, not a header",
+			original: "<?php\n$i = 0;\n$i++;\n",
+			diff:     "--- Original\n+++ New\n@@ -1,3 +1,3 @@\n <?php\n $i = 0;\n-$i++;\n+++$i;",
+			expected: "<?php\n$i = 0;\n++$i;\n",
+			wantErr:  false,
+		},
+		{
+			name:     "removed line starting with -- is content, not a header",
+			original: "<?php\n--$i;\necho $i;\n",
+			diff:     "--- Original\n+++ New\n@@ -1,3 +1,2 @@\n <?php\n---$i;\n echo $i;",
+			expected: "<?php\necho $i;\n",
+			wantErr:  false,
+		},
+		{
+			name:     "removed line starting with '-- ' is content, not a header",
+			original: "<?php\n$q = <<<SQL\n-- legacy\nSELECT 1;\nSQL;\n",
+			diff:     "--- Original\n+++ New\n@@ -1,5 +1,4 @@\n <?php\n $q = <<<SQL\n--- legacy\n SELECT 1;\n SQL;",
+			expected: "<?php\n$q = <<<SQL\nSELECT 1;\nSQL;\n",
+			wantErr:  false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -372,6 +428,32 @@ new line 2
 					"Want:\n%q\n"+
 					"=====================================",
 					result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestHunkStartOffset(t *testing.T) {
+	tests := []struct {
+		header     string
+		wantOffset int
+		wantOk     bool
+	}{
+		{header: "@@ -1,3 +1,3 @@", wantOffset: 0, wantOk: true},
+		{header: "@@ -10,7 +10,8 @@ function foo()", wantOffset: 9, wantOk: true},
+		{header: "@@ -3 +3 @@", wantOffset: 2, wantOk: true},
+		{header: "@@ -3 +3,2 @@", wantOffset: 2, wantOk: true},
+		{header: "@@ -1,3 +1 @@", wantOffset: 0, wantOk: true},
+		{header: "@@ -2,0 +3 @@", wantOffset: 2, wantOk: true},
+		{header: "@@ -0,0 +1,2 @@", wantOffset: 0, wantOk: true},
+		{header: "@@ invalid @@", wantOffset: 0, wantOk: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.header, func(t *testing.T) {
+			offset, ok := utils.HunkStartOffset(tt.header)
+			if offset != tt.wantOffset || ok != tt.wantOk {
+				t.Errorf("HunkStartOffset(%q) = (%d, %v), want (%d, %v)", tt.header, offset, ok, tt.wantOffset, tt.wantOk)
 			}
 		})
 	}

@@ -7,7 +7,6 @@ import (
 	"log"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,10 +30,6 @@ const (
 )
 
 var (
-	// hunkHeaderRegexp captures the original start line (group 1) and, when
-	// present, the original line count (group 2). The count is optional per
-	// the unified diff format ("@@ -1 +1 @@" is valid for single-line hunks).
-	hunkHeaderRegexp         = regexp.MustCompile(`@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@`)
 	ruleDescriptionPrefixRe  = regexp.MustCompile(`Description of .* rule.`)
 	ruleDescriptionConfigRe  = regexp.MustCompile(`(?s)(Fixer is configurable|Fixer applying).*`)
 	ruleDescriptionExampleRe = regexp.MustCompile(`(?s)Fixing examples:.*`)
@@ -194,18 +189,19 @@ func (dp *PhpCsFixer) parseDiffForDiagnostics(diff string) []protocol.Range {
 
 	lines := strings.Split(diff, "\n")
 	originalLineNum, lineChange := 0, false
+	// "---"/"+++" are file headers only before the first hunk; inside one
+	// they are removed/added content such as "--$i;" or "++$i;".
+	inHunk := false
 
 	for _, line := range lines {
-		if strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") {
+		if !inHunk && (strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++")) {
 			continue
 		}
 
 		if strings.HasPrefix(line, "@@") {
-			matches := hunkHeaderRegexp.FindStringSubmatch(line)
-			if len(matches) >= 2 {
-				if origLine, err := strconv.Atoi(matches[1]); err == nil {
-					originalLineNum = origLine - 1
-				}
+			inHunk = true
+			if offset, ok := utils.HunkStartOffset(line); ok {
+				originalLineNum = offset
 			}
 			lineChange = false
 			continue

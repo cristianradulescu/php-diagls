@@ -14,7 +14,11 @@ import (
 	"go.lsp.dev/protocol"
 )
 
-var hunkHeaderRegexp = regexp.MustCompile(`@@\s+-(\d+),(\d+)?\s+\+(\d+),(\d+)?\s+@@`)
+// hunkHeaderRegexp captures the original start line (group 1) and, when
+// present, the original line count (group 2), then the same for the new side
+// (groups 3 and 4). A count is optional per the unified diff format and
+// defaults to 1 ("@@ -3 +3 @@", "@@ -1,3 +1 @@").
+var hunkHeaderRegexp = regexp.MustCompile(`@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@`)
 
 // projectRootCache memoizes FindProjectRoot by the file's starting directory.
 // The project root can't change during a session (config is loaded once at
@@ -156,6 +160,32 @@ func CopyFile(src, dst string) error {
 	return os.WriteFile(dst, data, 0644)
 }
 
+// HunkStartOffset parses a unified diff hunk header ("@@ -l,s +l,s @@") and
+// returns how many lines of the original precede the hunk, which is also the
+// 0-based index of the first original line it covers. Normally that is l-1,
+// but when the original count s is 0 (a pure insertion) l names the line
+// AFTER which the new lines go, so l lines precede the hunk. ok is false when
+// the header can't be parsed.
+func HunkStartOffset(header string) (offset int, ok bool) {
+	matches := hunkHeaderRegexp.FindStringSubmatch(header)
+	if matches == nil {
+		return 0, false
+	}
+
+	start, err := strconv.Atoi(matches[1])
+	if err != nil {
+		return 0, false
+	}
+	if count, err := strconv.Atoi(matches[2]); err == nil && count == 0 {
+		return start, true
+	}
+	if start == 0 {
+		// Only valid with a zero count; don't let it go negative regardless.
+		return 0, true
+	}
+	return start - 1, true
+}
+
 // ApplyUnifiedDiff applies a unified diff to the original content to produce the modified content
 func ApplyUnifiedDiff(originalContent, diff string) (string, error) {
 	lines := strings.Split(originalContent, "\n")
@@ -170,26 +200,30 @@ func ApplyUnifiedDiff(originalContent, diff string) (string, error) {
 	var prevKind byte
 	originalLacksEOL, newLacksEOL := false, false
 
+	// "---"/"+++" lines are file headers only before the first hunk. Inside
+	// a hunk they are content: adding "++$i;" shows up as "+++$i;", removing
+	// "--$i;" or "-- comment" as "---$i;" / "--- comment". php-cs-fixer emits
+	// a single-file diff, so there are no further file headers after that.
+	inHunk := false
+
 	i := 0
 	for i < len(diffLines) {
 		line := diffLines[i]
 
 		// Skip diff header lines
-		if strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") {
+		if !inHunk && (strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++")) {
 			i++
 			continue
 		}
 
 		// Handle hunk header
 		if strings.HasPrefix(line, "@@") {
-			matches := hunkHeaderRegexp.FindStringSubmatch(line)
-			if len(matches) >= 2 {
-				if startLine, err := strconv.Atoi(matches[1]); err == nil {
-					// Copy lines before this hunk
-					for originalLineNum < startLine-1 && originalLineNum < len(lines) {
-						result = append(result, lines[originalLineNum])
-						originalLineNum++
-					}
+			inHunk = true
+			if offset, ok := HunkStartOffset(line); ok {
+				// Copy lines before this hunk
+				for originalLineNum < offset && originalLineNum < len(lines) {
+					result = append(result, lines[originalLineNum])
+					originalLineNum++
 				}
 			}
 			i++

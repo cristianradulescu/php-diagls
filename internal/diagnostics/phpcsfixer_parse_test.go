@@ -76,6 +76,22 @@ func TestPhpCsFixer_parseDiffForDiagnostics(t *testing.T) {
 			// 2 spaces + `$s = '` (6) + é (1) + 😀 (2) + `';` (2) = 13
 			want: []protocol.Range{rng(0, 2, 13)},
 		},
+		{
+			name: "removed line starting with -- is content, not a header",
+			diff: "--- a\n+++ b\n@@ -1,4 +1,3 @@\n <?php\n---$i;\n echo $i;\n-x\n+y\n",
+			// The dropped "---$i;" line used to leave the later change one line early.
+			want: []protocol.Range{rng(1, 0, 5), rng(3, 0, 1)},
+		},
+		{
+			name: "added line starting with ++ is content, not a header",
+			diff: "--- a\n+++ b\n@@ -1,2 +1,3 @@\n <?php\n+++$i;\n echo $i;\n",
+			want: []protocol.Range{rng(1, 0, 0)},
+		},
+		{
+			name: "pure insertion hunk goes after the named original line",
+			diff: "--- a\n+++ b\n@@ -2,0 +3 @@\n+inserted\n",
+			want: []protocol.Range{rng(2, 0, 0)},
+		},
 	}
 
 	for _, tt := range tests {
