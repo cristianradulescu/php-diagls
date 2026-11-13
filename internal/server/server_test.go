@@ -616,6 +616,180 @@ func TestDidChangeWatchedFiles(t *testing.T) {
 	}
 }
 
+// pubMessages returns the first diagnostic message of each publish for uri,
+// in order ("" for an empty publish).
+func pubMessages(conn *fakeConn, uri protocol.DocumentURI) []string {
+	var got []string
+	for _, p := range conn.published(uri) {
+		msg := ""
+		if len(p.Diagnostics) > 0 {
+			msg = p.Diagnostics[0].Message
+		}
+		got = append(got, msg)
+	}
+	return got
+}
+
+// A Deleted event cancels a run still waiting out its debounce, and events
+// are applied in order, so the last one for a URI wins, within one
+// notification as well as across several.
+func TestDidChangeWatchedFiles_DeleteCancelsPendingRun(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		batches   [][]protocol.FileChangeType
+		wantCalls int
+		wantPubs  []string
+	}{
+		{
+			name:     "delete after a pending change",
+			batches:  [][]protocol.FileChangeType{{protocol.FileChangeTypeChanged}, {protocol.FileChangeTypeDeleted}},
+			wantPubs: []string{""},
+		},
+		{
+			name:     "create then delete in one batch",
+			batches:  [][]protocol.FileChangeType{{protocol.FileChangeTypeCreated, protocol.FileChangeTypeDeleted}},
+			wantPubs: []string{""},
+		},
+		{
+			name:      "delete then create in one batch",
+			batches:   [][]protocol.FileChangeType{{protocol.FileChangeTypeDeleted, protocol.FileChangeTypeCreated}},
+			wantCalls: 1,
+			wantPubs:  []string{"", "x"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uri := fileURI(t.TempDir(), "w.php")
+			var mu sync.Mutex
+			calls := 0
+			s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+				return []protocol.Diagnostic{diag(0, "x")}, nil
+			}})
+
+			for _, batch := range tc.batches {
+				var changes []*protocol.FileEvent
+				for _, typ := range batch {
+					changes = append(changes, &protocol.FileEvent{URI: uri, Type: typ})
+				}
+				notify(t, s, protocol.MethodWorkspaceDidChangeWatchedFiles, protocol.DidChangeWatchedFilesParams{Changes: changes})
+			}
+
+			if tc.wantCalls > 0 {
+				conn.waitFor(t, 3*time.Second, func() bool { return len(conn.published(uri)) == len(tc.wantPubs) })
+			} else {
+				// Outlast the debounce a cancelled timer would have fired after.
+				time.Sleep(2 * diagnosticsDebounceInterval)
+			}
+			waitForDiagStateReleased(t, s, conn)
+
+			mu.Lock()
+			gotCalls := calls
+			mu.Unlock()
+			if gotCalls != tc.wantCalls {
+				t.Errorf("provider called %d times, want %d", gotCalls, tc.wantCalls)
+			}
+			if got := pubMessages(conn, uri); fmt.Sprint(got) != fmt.Sprint(tc.wantPubs) {
+				t.Errorf("publishes = %q, want %q", got, tc.wantPubs)
+			}
+			if msgs := conn.messages(); len(msgs) != 0 {
+				t.Errorf("unexpected window messages: %v", msgs)
+			}
+		})
+	}
+}
+
+// A run already in flight when its file is deleted must neither publish
+// after the empty list nor report the tools failing on the missing file.
+func TestDidChangeWatchedFiles_DeleteDiscardsInFlightRun(t *testing.T) {
+	uri := fileURI(t.TempDir(), "w.php")
+	started, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
+		// A docker exec that ignores its cancellation until released, then
+		// fails because the file is gone.
+		close(started)
+		<-release
+		return []protocol.Diagnostic{diag(0, "late")}, errors.New("Could not open input file")
+	}})
+
+	notify(t, s, protocol.MethodWorkspaceDidChangeWatchedFiles, protocol.DidChangeWatchedFilesParams{
+		Changes: []*protocol.FileEvent{{URI: uri, Type: protocol.FileChangeTypeChanged}},
+	})
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("run did not start")
+	}
+	notify(t, s, protocol.MethodWorkspaceDidChangeWatchedFiles, protocol.DidChangeWatchedFilesParams{
+		Changes: []*protocol.FileEvent{{URI: uri, Type: protocol.FileChangeTypeDeleted}},
+	})
+	close(release)
+
+	// The run releases its analysis slot only after its cleanup, so once no
+	// slot is held it has finished entirely.
+	conn.waitFor(t, 3*time.Second, func() bool { return len(s.analysisSem) == 0 })
+	waitForDiagStateReleased(t, s, conn)
+
+	if got := pubMessages(conn, uri); len(got) != 1 || got[0] != "" {
+		t.Errorf("publishes = %q, want only the empty one from the delete", got)
+	}
+	if msgs := conn.messages(); len(msgs) != 0 {
+		t.Errorf("a run cancelled by a delete must not message the user, got %v", msgs)
+	}
+}
+
+// An open document whose file is deleted keeps its buffer (the editor still
+// owns it), and saving it recreates the file and analyses it again, although
+// the delete dropped its generation entry.
+func TestDidChangeWatchedFiles_DeletedOpenDocumentIsAnalysedAfterSave(t *testing.T) {
+	uri := fileURI(t.TempDir(), "a.php")
+	var mu sync.Mutex
+	calls := 0
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		return []protocol.Diagnostic{diag(0, "x")}, nil
+	}})
+
+	notify(t, s, protocol.MethodTextDocumentDidOpen, protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: uri, Text: "<?php\n"},
+	})
+	// Deleted while didOpen's run is still pending: that run is cancelled.
+	notify(t, s, protocol.MethodWorkspaceDidChangeWatchedFiles, protocol.DidChangeWatchedFilesParams{
+		Changes: []*protocol.FileEvent{{URI: uri, Type: protocol.FileChangeTypeDeleted}},
+	})
+	if content, ok := s.getDocumentContent(uri); !ok || content != "<?php\n" {
+		t.Errorf("open document's buffer must survive the delete, got %q (cached %v)", content, ok)
+	}
+	if _, hasGen, _, _ := diagState(s, uri); hasGen {
+		t.Error("delete should drop the URI's generation entry")
+	}
+
+	notify(t, s, protocol.MethodTextDocumentDidSave, protocol.DidSaveTextDocumentParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+	})
+	conn.waitFor(t, 3*time.Second, func() bool { return len(conn.published(uri)) == 2 })
+	waitForDiagStateReleased(t, s, conn)
+
+	if got := pubMessages(conn, uri); fmt.Sprint(got) != fmt.Sprint([]string{"", "x"}) {
+		t.Errorf("publishes = %q, want [\"\" \"x\"]", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Errorf("provider called %d times, want 1 (only the save's run)", calls)
+	}
+}
+
 // diagState returns uri's diagnostics bookkeeping entries.
 func diagState(s *Server, uri protocol.DocumentURI) (gen uint64, hasGen bool, run diagnosticsRun, hasRun bool) {
 	s.diagMu.Lock()

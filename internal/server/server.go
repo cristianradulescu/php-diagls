@@ -304,12 +304,20 @@ func (s *Server) handleDidChangeWatchedFiles(ctx context.Context, _ jsonrpc2.Rep
 		return nil
 	}
 
+	// Events are applied in order, so within one batch the last event for a
+	// URI wins: [Deleted, Created] ends with a scheduled run, [Created,
+	// Deleted] with nothing scheduled and an empty publish.
 	for _, change := range params.Changes {
 		if strings.HasSuffix(string(change.URI), ".php") {
 			switch change.Type {
 			case protocol.FileChangeTypeChanged, protocol.FileChangeTypeCreated:
 				s.scheduleDiagnostics(change.URI)
 			case protocol.FileChangeTypeDeleted:
+				// As on didClose, a pending or in-flight run must not publish
+				// diagnostics for the missing file after the empty list (or
+				// report the tools failing on it). An open document's buffer
+				// stays cached: the editor still owns it and will close it.
+				s.cancelScheduledDiagnostics(change.URI)
 				s.publishDiagnostics(ctx, change.URI, []protocol.Diagnostic{})
 			}
 		}
