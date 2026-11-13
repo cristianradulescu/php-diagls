@@ -474,9 +474,10 @@ func (dp *PhpCsFixer) Format(ctx context.Context, file File, content string) (st
 		return content, nil
 	}
 
+	var timeout time.Duration
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
-		timeout := 30 * time.Second
+		timeout = 30 * time.Second
 		if dp.config.Format.TimeoutSeconds > 0 {
 			timeout = time.Duration(dp.config.Format.TimeoutSeconds) * time.Second
 		}
@@ -499,7 +500,7 @@ func (dp *PhpCsFixer) Format(ctx context.Context, file File, content string) (st
 	if result.Err != nil {
 		if ctx.Err() != nil {
 			log.Printf("%s%s php-cs-fixer execution cancelled: %v", logging.LogTagLSP, logging.LogTagServer, ctx.Err())
-			return content, fmt.Errorf("formatting cancelled: %w", ctx.Err())
+			return content, formatInterruptedError(ctx.Err(), timeout)
 		}
 
 		log.Printf("%s%s php-cs-fixer failed after %v: %v", logging.LogTagLSP, logging.LogTagServer, duration, result.Err)
@@ -511,7 +512,7 @@ func (dp *PhpCsFixer) Format(ctx context.Context, file File, content string) (st
 	} else if result.ExitCode != 0 {
 		log.Printf("%s%s php-cs-fixer returned non-zero exit code %d after %v", logging.LogTagLSP, logging.LogTagServer, result.ExitCode, duration)
 		log.Printf("%s%s php-cs-fixer stderr: %s", logging.LogTagLSP, logging.LogTagServer, string(result.Stderr))
-		return content, fmt.Errorf("php-cs-fixer failed with exit code %d", result.ExitCode)
+		return content, toolExitError("php-cs-fixer", result.ExitCode, result.Stderr, result.Stdout)
 	} else {
 		log.Printf("%s%s php-cs-fixer completed successfully in %v, output length: %d bytes", logging.LogTagLSP, logging.LogTagServer, duration, len(result.Stdout))
 	}

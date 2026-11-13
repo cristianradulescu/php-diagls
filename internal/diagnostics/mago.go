@@ -301,9 +301,10 @@ func (dp *Mago) Format(ctx context.Context, file File, content string) (string, 
 		return content, nil
 	}
 
+	var timeout time.Duration
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
-		timeout := 30 * time.Second
+		timeout = 30 * time.Second
 		if dp.config.Format.TimeoutSeconds > 0 {
 			timeout = time.Duration(dp.config.Format.TimeoutSeconds) * time.Second
 		}
@@ -316,14 +317,14 @@ func (dp *Mago) Format(ctx context.Context, file File, content string) (string, 
 
 	if result.Err != nil {
 		if ctx.Err() != nil {
-			return content, fmt.Errorf("formatting cancelled: %w", ctx.Err())
+			return content, formatInterruptedError(ctx.Err(), timeout)
 		}
 		return content, fmt.Errorf("mago format command failed: %w", result.Err)
 	}
 	// Unlike php-cs-fixer, mago exits 0 whether or not it changed anything;
 	// any non-zero exit (e.g. 2 on a parse error) is a failure.
 	if result.ExitCode != 0 {
-		return content, fmt.Errorf("mago format failed (exit %d): %s", result.ExitCode, utils.SummarizeOutput(result.Stderr, result.Stdout))
+		return content, toolExitError("mago format", result.ExitCode, result.Stderr, result.Stdout)
 	}
 
 	return string(result.Stdout), nil

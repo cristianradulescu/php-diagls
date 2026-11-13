@@ -113,6 +113,8 @@ A version that doesn't exist fails the build. Versions aren't checked against ea
 
 The LSP server supports automatic document formatting using php-cs-fixer (described below) or Mago (see [Mago](#mago)). When enabled, you can format PHP files using your editor's format command.
 
+If formatting fails (for example a syntax error the tool refuses to fix, a stopped container, or exceeding `format.timeoutSeconds`), the document is left unchanged and the server shows an error message naming the provider and the reason; a format request your editor cancels is not reported.
+
 ### How It Works
 
 1. **Stdin Processing**: Content is sent to php-cs-fixer via stdin (no temporary files)

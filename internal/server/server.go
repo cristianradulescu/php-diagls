@@ -523,6 +523,18 @@ func (s *Server) scheduleDiagnosticsPriority(uri protocol.DocumentURI) {
 // leave the client waiting on a reply that never comes. Concurrent requests
 // for the same document each get their own reply; the client applies
 // whichever it receives.
+//
+// A provider failure (tool error, timeout, stopped container, diff that does
+// not apply) still gets an empty edit list, not an error reply, and is
+// reported with window/showMessage like diagnostics failures are: format on
+// save sends this request on every save, and clients differ on error replies
+// to it (some block or nag the save flow), while showMessage behaves the same
+// everywhere. Every failure is reported, without the dampening diagnostics
+// timeouts get, because each request is a user action (a format command or a
+// save) whose silent no-op is exactly what the user would otherwise see. A
+// request the client cancelled is not a failure and is not reported. An
+// unreadable file is different: there is no document to format, so that
+// request is answered with an error.
 func (s *Server) formatDocument(ctx context.Context, reply jsonrpc2.Replier, params protocol.DocumentFormattingParams) {
 	uri := params.TextDocument.URI
 
@@ -556,7 +568,15 @@ func (s *Server) formatDocument(ctx context.Context, reply jsonrpc2.Replier, par
 		provider := formattingProviders[0]
 		formattedContent, err := provider.Format(ctx, file, content)
 		if err != nil {
-			log.Printf("%s%s Formatting failed: %v", logging.LogTagLSP, logging.LogTagServer, err)
+			if errors.Is(ctx.Err(), context.Canceled) {
+				// The client cancelled the request ($/cancelRequest): it no
+				// longer wants the result, so there is nothing to tell it.
+				log.Printf("%s%s Formatting %s cancelled by the client: %v", logging.LogTagLSP, logging.LogTagServer, file.RelativePath, err)
+			} else {
+				message := fmt.Sprintf("Formatting %s with %s failed: %v", file.RelativePath, provider.Name(), err)
+				log.Printf("%s%s %s", logging.LogTagLSP, logging.LogTagServer, message)
+				s.showWindowMessage(context.Background(), protocol.MessageTypeError, message)
+			}
 			_ = reply(ctx, []protocol.TextEdit{}, nil)
 			return
 		}

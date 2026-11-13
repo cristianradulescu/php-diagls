@@ -2,10 +2,13 @@ package diagnostics
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/cristianradulescu/php-diagls/internal/config"
 	"github.com/cristianradulescu/php-diagls/internal/container"
+	"github.com/cristianradulescu/php-diagls/internal/utils"
 	"go.lsp.dev/protocol"
 )
 
@@ -24,6 +27,36 @@ type DiagnosticsProvider interface {
 	Id() string
 	Name() string
 	Analyze(ctx context.Context, file File) ([]protocol.Diagnostic, error)
+}
+
+// FormatTimeoutError is returned by Format when it was cut short by the
+// timeout it set itself (format.timeoutSeconds). Its text is shown to the
+// user, so it names the timeout; it still matches context.DeadlineExceeded.
+type FormatTimeoutError struct {
+	Timeout time.Duration
+}
+
+func (e FormatTimeoutError) Error() string {
+	return fmt.Sprintf("timed out after %v (raise format.timeoutSeconds to allow longer)", e.Timeout)
+}
+
+func (e FormatTimeoutError) Unwrap() error { return context.DeadlineExceeded }
+
+// formatInterruptedError returns the error for a Format run whose context
+// ended with ctxErr. timeout is the deadline Format added itself, or 0 when
+// the caller's context already carried one.
+func formatInterruptedError(ctxErr error, timeout time.Duration) error {
+	if errors.Is(ctxErr, context.DeadlineExceeded) && timeout > 0 {
+		return FormatTimeoutError{Timeout: timeout}
+	}
+	return fmt.Errorf("formatting cancelled: %w", ctxErr)
+}
+
+// toolExitError is the error for a tool that exited with an unexpected code.
+// It carries a short excerpt of the tool's output (stderr preferred), since a
+// bare exit code tells the user nothing about why it failed.
+func toolExitError(tool string, exitCode int, stderr, stdout []byte) error {
+	return fmt.Errorf("%s failed (exit %d): %s", tool, exitCode, utils.SummarizeOutput(stderr, stdout))
 }
 
 func NewDiagnosticsProvider(providerId string, providerConfig config.DiagnosticsProvider) (DiagnosticsProvider, error) {

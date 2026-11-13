@@ -1050,20 +1050,114 @@ func TestFormatting_MissingFileRepliesError(t *testing.T) {
 	}
 }
 
-func TestFormatting_ProviderErrorRepliesEmpty(t *testing.T) {
-	uri := fileURI(t.TempDir(), "a.php")
-	s, _ := newTestServer(t)
-	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(context.Context, diagnostics.File, string) (string, error) {
-		return "", errors.New("php-cs-fixer exploded")
-	}}}
-	s.setDocumentContent(uri, "<?php")
+// A formatting failure is answered with no edits (never an error reply) and
+// reported with one window/showMessage naming the file, the provider and the
+// reason; non-failures stay silent.
+func TestFormatting_ReportsFailuresOnly(t *testing.T) {
+	type formatFunc = func(ctx context.Context, file diagnostics.File, content string) (string, error)
+	tests := []struct {
+		name         string
+		format       formatFunc // nil: no formatting provider configured
+		clientCancel bool       // the client cancels the request while it runs
+		wantEdits    int
+		wantMessage  []string // substrings of the one expected message; nil: no message
+	}{
+		{
+			name: "provider error is reported with provider name and reason",
+			format: func(_ context.Context, _ diagnostics.File, content string) (string, error) {
+				return content, errors.New("php-cs-fixer failed (exit 4): PHP Parse error: syntax error, unexpected end of file")
+			},
+			wantMessage: []string{"Formatting ", "a.php", "with fake failed", "PHP Parse error: syntax error"},
+		},
+		{
+			name: "timeout is reported with the timeout",
+			format: func(_ context.Context, _ diagnostics.File, content string) (string, error) {
+				return content, diagnostics.FormatTimeoutError{Timeout: 30 * time.Second}
+			},
+			wantMessage: []string{"with fake failed", "timed out after 30s"},
+		},
+		{
+			name: "client cancellation is silent",
+			format: func(ctx context.Context, _ diagnostics.File, content string) (string, error) {
+				<-ctx.Done()
+				return content, fmt.Errorf("formatting cancelled: command cancelled: %w", ctx.Err())
+			},
+			clientCancel: true,
+		},
+		{
+			name: "success replies with edits",
+			format: func(_ context.Context, _ diagnostics.File, content string) (string, error) {
+				return content + "\n", nil
+			},
+			wantEdits: 1,
+		},
+		{
+			name: "nothing to change (or excluded path) is silent",
+			format: func(_ context.Context, _ diagnostics.File, content string) (string, error) {
+				return content, nil
+			},
+		},
+		{name: "no formatting provider is silent"},
+	}
 
-	r := newReply()
-	call(t, s, protocol.MethodTextDocumentFormatting, formatParams(uri), r)
-	r.wait(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			uri := fileURI(t.TempDir(), "a.php")
+			s, conn := newTestServer(t)
+			s.setDocumentContent(uri, "<?php")
 
-	if edits, ok := r.result.([]protocol.TextEdit); !ok || len(edits) != 0 || r.err != nil {
-		t.Errorf("formatter failure should yield no edits and no error, got %+v err=%v", r.result, r.err)
+			started := make(chan struct{})
+			if tt.format != nil {
+				var once sync.Once
+				s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(ctx context.Context, file diagnostics.File, content string) (string, error) {
+					once.Do(func() { close(started) })
+					return tt.format(ctx, file, content)
+				}}}
+			}
+
+			// Called directly rather than through Handle so the test owns the
+			// request context, which $/cancelRequest cancels in production.
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			r := newReply()
+			s.formatDocument(ctx, r.fn, formatParams(uri))
+			if tt.clientCancel {
+				<-started
+				cancel()
+			}
+			r.wait(t)
+
+			r.mu.Lock()
+			edits, isEdits := r.result.([]protocol.TextEdit)
+			replyErr := r.err
+			r.mu.Unlock()
+			if !isEdits || replyErr != nil {
+				t.Fatalf("expected an edit list and no error reply, got %#v err=%v", r.result, replyErr)
+			}
+			if len(edits) != tt.wantEdits {
+				t.Errorf("got %d edits, want %d", len(edits), tt.wantEdits)
+			}
+
+			sent := conn.notifications(protocol.MethodWindowShowMessage)
+			if tt.wantMessage == nil {
+				if len(sent) != 0 {
+					t.Errorf("expected no message, got %v", conn.messages())
+				}
+				return
+			}
+			if len(sent) != 1 {
+				t.Fatalf("expected exactly one message, got %v", conn.messages())
+			}
+			params := sent[0].params.(*protocol.ShowMessageParams)
+			if params.Type != protocol.MessageTypeError {
+				t.Errorf("message type = %v, want error", params.Type)
+			}
+			for _, want := range tt.wantMessage {
+				if !strings.Contains(params.Message, want) {
+					t.Errorf("message %q does not contain %q", params.Message, want)
+				}
+			}
+		})
 	}
 }
 
