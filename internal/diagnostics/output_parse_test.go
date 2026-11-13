@@ -33,7 +33,7 @@ func TestPhpStan_diagnosticsFromReport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	diags, err := dp.diagnosticsFromReport(report)
+	diags, err := dp.diagnosticsFromReport(report, "src/Foo.php")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -59,12 +59,201 @@ func TestPhpStan_diagnosticsFromReport_SurfacesTopLevelErrors(t *testing.T) {
 	dp := NewPhpStan(config.DiagnosticsProvider{})
 	report := PhpstanOutputResult{Errors: []string{"Config file phpstan.neon does not exist.", "second"}}
 
-	diags, err := dp.diagnosticsFromReport(report)
+	diags, err := dp.diagnosticsFromReport(report, "src/Foo.php")
 	if len(diags) != 0 {
 		t.Errorf("expected no diagnostics, got %d", len(diags))
 	}
 	if err == nil || !strings.Contains(err.Error(), "phpstan.neon does not exist") || !strings.Contains(err.Error(), "second") {
 		t.Errorf("expected both errors surfaced, got %v", err)
+	}
+}
+
+func TestPhpStan_diagnosticsFromReport_FiltersByFile(t *testing.T) {
+	dp := NewPhpStan(config.DiagnosticsProvider{})
+
+	type msg struct {
+		Message string `json:"message"`
+		Line    int    `json:"line"`
+	}
+	type file struct {
+		Messages []msg `json:"messages"`
+	}
+
+	tests := []struct {
+		name         string
+		relativePath string
+		files        map[string][]msg
+		want         []string // messages, in order
+	}{
+		{
+			name:         "single matching absolute key",
+			relativePath: "src/Foo.php",
+			files:        map[string][]msg{"/app/src/Foo.php": {{"foo", 3}}},
+			want:         []string{"foo"},
+		},
+		{
+			name:         "trait error for another file is excluded",
+			relativePath: "src/Bar.php",
+			files: map[string][]msg{
+				"/app/src/Bar.php": {{"bar", 5}},
+				"/app/src/FooTrait.php (in context of class App\\Bar)": {{"in trait", 2}},
+			},
+			want: []string{"bar"},
+		},
+		{
+			name:         "trait error is excluded even when nothing else is reported",
+			relativePath: "src/Bar.php",
+			files: map[string][]msg{
+				"/app/src/FooTrait.php (in context of class App\\Bar)": {{"in trait", 2}},
+			},
+			want: nil,
+		},
+		{
+			name:         "analysed trait file keeps its context-suffixed errors",
+			relativePath: "src/FooTrait.php",
+			files: map[string][]msg{
+				"/app/src/FooTrait.php (in context of class App\\Bar)":  {{"in trait", 2}},
+				"/app/src/FooTrait.php (in context of anonymous class)": {{"in trait", 2}},
+			},
+			want: []string{"in trait (in context of anonymous class)", "in trait (in context of class App\\Bar)"},
+		},
+		{
+			name:         "unrelated other file is excluded",
+			relativePath: "src/Foo.php",
+			files: map[string][]msg{
+				"/app/src/Foo.php":       {{"foo", 1}},
+				"/app/config/boot.php":   {{"boot", 1}},
+				"/app/src/Foo.php.bak":   {{"bak", 1}},
+				"/app/src/Sub/Other.php": {{"other", 1}},
+			},
+			want: []string{"foo"},
+		},
+		{
+			name:         "relative and dot-prefixed keys match",
+			relativePath: "src/Foo.php",
+			files: map[string][]msg{
+				"src/Foo.php":   {{"relative", 1}},
+				"./src/Foo.php": {{"dotted", 2}},
+			},
+			want: []string{"relative", "dotted"},
+		},
+		{
+			name:         "suffix must sit on a path-segment boundary",
+			relativePath: "src/Foo.php",
+			files: map[string][]msg{
+				"/app/src/Foo.php":         {{"foo", 1}},
+				"/app/other/xsrc/Foo.php":  {{"xsrc", 1}},
+				"/app/src/Foo.php/Foo.php": {{"nested", 1}},
+			},
+			want: []string{"foo"},
+		},
+		{
+			name:         "nothing matches by path: single same-named file is accepted",
+			relativePath: "src/Foo.php",
+			files: map[string][]msg{
+				"/var/www/html/lib/Foo.php": {{"mapped", 4}},
+				"/var/www/html/boot.php":    {{"boot", 1}},
+			},
+			want: []string{"mapped"},
+		},
+		{
+			name:         "nothing matches by path: ambiguous same-named files are dropped",
+			relativePath: "src/Foo.php",
+			files: map[string][]msg{
+				"/a/Foo.php": {{"a", 1}},
+				"/b/Foo.php": {{"b", 1}},
+			},
+			want: nil,
+		},
+		{
+			name:         "fallback is not used when something matched by path",
+			relativePath: "src/Foo.php",
+			files: map[string][]msg{
+				"/app/src/Foo.php": {{"foo", 1}},
+				"/app/lib/Foo.php": {{"lib", 1}},
+			},
+			want: []string{"foo"},
+		},
+		{
+			name:         "sorted by line, stable within a line",
+			relativePath: "src/Foo.php",
+			files: map[string][]msg{
+				"/app/src/Foo.php": {{"l9", 9}, {"l2a", 2}, {"l0", 0}, {"l2b", 2}, {"l1", 1}},
+			},
+			want: []string{"l0", "l1", "l2a", "l2b", "l9"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files := map[string]file{}
+			for k, v := range tt.files {
+				files[k] = file{Messages: v}
+			}
+			raw, err := json.Marshal(map[string]any{"files": files, "errors": []string{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report PhpstanOutputResult
+			if err := json.Unmarshal(raw, &report); err != nil {
+				t.Fatal(err)
+			}
+
+			// Repeat to catch map-order nondeterminism.
+			for range 20 {
+				diags, err := dp.diagnosticsFromReport(report, tt.relativePath)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				var got []string
+				for _, d := range diags {
+					got = append(got, d.Message)
+				}
+				if strings.Join(got, "|") != strings.Join(tt.want, "|") {
+					t.Fatalf("got %q, want %q", got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestPhpStan_diagnosticsFromReport_ErrorsAlongsideFilteredDiagnostics(t *testing.T) {
+	dp := NewPhpStan(config.DiagnosticsProvider{})
+	raw := `{
+	  "files": {
+	    "/app/src/Foo.php": {"messages": [{"message": "foo", "line": 3, "ignorable": true}]},
+	    "/app/src/Other.php": {"messages": [{"message": "other", "line": 1, "ignorable": true}]}
+	  },
+	  "errors": ["Bootstrap file boot.php does not exist."]
+	}`
+	var report PhpstanOutputResult
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatal(err)
+	}
+
+	diags, err := dp.diagnosticsFromReport(report, "src/Foo.php")
+	if len(diags) != 1 || diags[0].Message != "foo" || diags[0].Range.Start.Line != 2 {
+		t.Errorf("expected only the Foo.php diagnostic, got %+v", diags)
+	}
+	if err == nil || !strings.Contains(err.Error(), "boot.php does not exist") {
+		t.Errorf("expected top-level error surfaced, got %v", err)
+	}
+}
+
+func TestSplitPhpstanFileKey(t *testing.T) {
+	tests := []struct {
+		key, wantPath, wantContext string
+	}{
+		{"/app/src/Foo.php", "/app/src/Foo.php", ""},
+		{"/app/src/T.php (in context of class App\\Bar)", "/app/src/T.php", "class App\\Bar"},
+		{"/app/src/T.php (in context of anonymous class)", "/app/src/T.php", "anonymous class"},
+		{"/app/dir (in context of x/T.php", "/app/dir (in context of x/T.php", ""},
+	}
+	for _, tt := range tests {
+		gotPath, gotContext := splitPhpstanFileKey(tt.key)
+		if gotPath != tt.wantPath || gotContext != tt.wantContext {
+			t.Errorf("splitPhpstanFileKey(%q) = (%q, %q), want (%q, %q)", tt.key, gotPath, gotContext, tt.wantPath, tt.wantContext)
+		}
 	}
 }
 
