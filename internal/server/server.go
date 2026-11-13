@@ -150,9 +150,27 @@ func (s *Server) Handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc
 	case protocol.MethodExit:
 		return s.handleExit(ctx, reply, req)
 	default:
-		log.Printf("%s%s Unhandled method: %s", logging.LogTagLSP, logging.LogTagServer, req.Method())
-		return reply(ctx, nil, nil)
+		// Only a request (a *jsonrpc2.Call, which has an id) can be answered;
+		// JSON-RPC requires MethodNotFound for one we don't implement, even
+		// if its name starts with "$/". A notification can't be answered at
+		// all (jsonrpc2's replier drops the reply), and the LSP spec lets
+		// unknown ones, "$/" ones included, be ignored.
+		if _, isRequest := req.(*jsonrpc2.Call); isRequest {
+			log.Printf("%s%s Unhandled request: %s", logging.LogTagLSP, logging.LogTagServer, req.Method())
+			return reply(ctx, nil, methodNotFoundError(req.Method()))
+		}
+		log.Printf("%s%s Unhandled notification: %s", logging.LogTagLSP, logging.LogTagServer, req.Method())
+		return nil
 	}
+}
+
+// methodNotFoundError builds the JSON-RPC MethodNotFound error to reply with
+// to a request the server doesn't implement. It's built with Errorf rather
+// than by wrapping jsonrpc2.ErrMethodNotFound (as jsonrpc2.MethodNotFoundHandler
+// does), because jsonrpc2 sends a wrapped *jsonrpc2.Error as is, dropping the
+// outer message and with it the method name.
+func methodNotFoundError(method string) error {
+	return jsonrpc2.Errorf(jsonrpc2.MethodNotFound, "method not found: %s", method)
 }
 
 // invalidParamsError builds the JSON-RPC InvalidParams error to reply with

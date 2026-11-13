@@ -1731,12 +1731,80 @@ func TestExecuteCommand(t *testing.T) {
 	}
 }
 
-func TestUnknownMethodIsAcknowledged(t *testing.T) {
-	s, _ := newTestServer(t)
-	r := newReply()
-	call(t, s, "some/unknownMethod", struct{}{}, r)
-	if r.calls != 1 || r.err != nil {
-		t.Errorf("expected a nil reply, got calls=%d err=%v", r.calls, r.err)
+// JSON-RPC requires MethodNotFound for a request the server doesn't
+// implement, "$/" ones included; replying with a null result would claim
+// support it doesn't have.
+func TestHandle_UnknownRequestRepliesMethodNotFound(t *testing.T) {
+	for _, method := range []string{
+		protocol.MethodTextDocumentHover,
+		protocol.MethodTextDocumentCodeAction,
+		protocol.MethodWorkspaceSymbol,
+		"some/unknownMethod",
+		"$/unknownRequest",
+	} {
+		t.Run(method, func(t *testing.T) {
+			s, conn := newTestServer(t)
+			req, err := jsonrpc2.NewCall(jsonrpc2.NewNumberID(1), method, json.RawMessage(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := newReply()
+			if err := s.Handle(context.Background(), r.fn, req); err != nil {
+				t.Errorf("Handle returned %v, want nil", err)
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.calls != 1 {
+				t.Fatalf("expected exactly one reply, got %d", r.calls)
+			}
+			if r.result != nil {
+				t.Errorf("expected no result alongside the error, got %v", r.result)
+			}
+			var rpcErr *jsonrpc2.Error
+			if !errors.As(r.err, &rpcErr) || rpcErr.Code != jsonrpc2.MethodNotFound {
+				t.Fatalf("expected a MethodNotFound error reply, got %v", r.err)
+			}
+			if !strings.Contains(rpcErr.Message, method) {
+				t.Errorf("error message %q should name the method %q", rpcErr.Message, method)
+			}
+			if msgs := conn.messages(); len(msgs) != 0 {
+				t.Errorf("expected no window messages, got %v", msgs)
+			}
+		})
+	}
+}
+
+// A notification can't be answered, and the LSP spec lets unknown ones
+// ("$/" ones included) be ignored: no reply, no error, no user-visible noise.
+func TestHandle_UnknownNotificationIsIgnored(t *testing.T) {
+	for _, method := range []string{
+		protocol.MethodWorkspaceDidChangeConfiguration,
+		protocol.MethodTextDocumentWillSave,
+		"some/unknownNotification",
+		protocol.MethodSetTrace,
+		protocol.MethodProgress,
+		"$/unknownNotification",
+	} {
+		t.Run(method, func(t *testing.T) {
+			s, conn := newTestServer(t)
+			req, err := jsonrpc2.NewNotification(method, json.RawMessage(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := newReply()
+			if err := s.Handle(context.Background(), r.fn, req); err != nil {
+				t.Errorf("Handle returned %v, want nil", err)
+			}
+			if r.calls != 0 {
+				t.Errorf("notifications must not be replied to, got %d replies", r.calls)
+			}
+			if n := len(conn.notifications(protocol.MethodTextDocumentPublishDiagnostics)); n != 0 {
+				t.Errorf("expected no publishes, got %d", n)
+			}
+			if msgs := conn.messages(); len(msgs) != 0 {
+				t.Errorf("expected no window messages, got %v", msgs)
+			}
+		})
 	}
 }
 
