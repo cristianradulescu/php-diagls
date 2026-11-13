@@ -465,3 +465,59 @@ func TestMergeMagoDiagnostics(t *testing.T) {
 		t.Errorf("unexpected merge result: %+v", merged)
 	}
 }
+
+func TestMagoFormatResult(t *testing.T) {
+	const content = "<?php\necho  1;\n"
+	tests := []struct {
+		name     string
+		content  string
+		exitCode int
+		stdout   string
+		stderr   string
+		want     string
+		wantErr  string // substring; empty means no error
+	}{
+		{name: "formatted output", content: content, stdout: "<?php\n\necho 1;\n", want: "<?php\n\necho 1;\n"},
+		{name: "unchanged output", content: content, stdout: content, want: content},
+		{name: "leading HTML kept", content: "<p>hi</p>\n<?php echo  1;\n", stdout: "<p>hi</p>\n<?php echo 1;\n", want: "<p>hi</p>\n<?php echo 1;\n"},
+		{name: "empty stdout", content: content, want: content, wantErr: "mago format exited 0 but printed nothing (stderr: (no output))"},
+		{name: "empty stdout shows stderr", content: content, stderr: "WARN something\n", want: content, wantErr: "(stderr: WARN something)"},
+		{name: "empty stdout for whitespace-only file", content: "\n\n", want: "\n\n", wantErr: "printed nothing"},
+		{name: "whitespace-only stdout", content: content, stdout: "\n \n", want: content, wantErr: "printed only whitespace for a non-empty file"},
+		{name: "whitespace-only file stays whitespace", content: "\n\n", stdout: "\n", want: "\n"},
+		{name: "non-zero exit", content: content, exitCode: 2, stderr: "error: failed to parse\n", want: content, wantErr: "mago format failed (exit 2): error: failed to parse"},
+		{name: "non-zero exit falls back to stdout", content: content, exitCode: 2, stdout: "partial", want: content, wantErr: "mago format failed (exit 2): partial"},
+		{name: "empty content, empty stdout", content: "", stdout: "", want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := magoFormatResult(tt.content, tt.exitCode, []byte(tt.stdout), []byte(tt.stderr))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+			}
+			if got != tt.want {
+				t.Errorf("expected %q, got %q", tt.want, got)
+			}
+		})
+	}
+}
+
+// An empty buffer is returned before mago is run: with a nonexistent
+// container, reaching docker would fail (exit 1) and return an error.
+func TestMago_Format_EmptyContent(t *testing.T) {
+	dp := NewMago(config.DiagnosticsProvider{
+		Enabled:   true,
+		Container: "php-diagls-nonexistent-container",
+		Path:      "/usr/local/bin/mago",
+		Format:    config.FormatConfig{Enabled: true},
+	})
+	got, err := dp.Format(t.Context(), File{Path: "/tmp/test.php", RelativePath: "test.php"}, "")
+	if err != nil || got != "" {
+		t.Errorf("expected empty content and no error, got %q, %v", got, err)
+	}
+}

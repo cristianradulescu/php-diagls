@@ -321,13 +321,32 @@ func (dp *Mago) Format(ctx context.Context, file File, content string) (string, 
 		}
 		return content, fmt.Errorf("mago format command failed: %w", result.Err)
 	}
+	return magoFormatResult(content, result.ExitCode, result.Stdout, result.Stderr)
+}
+
+// magoFormatResult decides what `mago format --stdin-input` produced, given
+// the buffer it was fed. The result replaces the user's whole buffer, so
+// output that would wipe it is rejected rather than trusted.
+func magoFormatResult(content string, exitCode int, stdout, stderr []byte) (string, error) {
 	// Unlike php-cs-fixer, mago exits 0 whether or not it changed anything;
 	// any non-zero exit (e.g. 2 on a parse error) is a failure.
-	if result.ExitCode != 0 {
-		return content, toolExitError("mago format", result.ExitCode, result.Stderr, result.Stdout)
+	if exitCode != 0 {
+		return content, toolExitError("mago format", exitCode, stderr, stdout)
+	}
+	// On success mago always writes the whole file to stdout: the formatted
+	// code, the input unchanged, or (for a path its own excludes skip) the
+	// input as-is. So nothing on stdout means the output was lost (mago
+	// ignores stdout write errors and still exits 0, or a wrapper swallowed
+	// it), not "no changes".
+	if len(stdout) == 0 && content != "" {
+		return content, fmt.Errorf("mago format exited 0 but printed nothing (stderr: %s); the buffer was left unchanged", utils.SummarizeOutput(stderr, nil))
+	}
+	// Formatting only changes layout, so code can't turn into whitespace.
+	if strings.TrimSpace(content) != "" && strings.TrimSpace(string(stdout)) == "" {
+		return content, fmt.Errorf("mago format exited 0 but printed only whitespace for a non-empty file (stderr: %s); the buffer was left unchanged", utils.SummarizeOutput(stderr, nil))
 	}
 
-	return string(result.Stdout), nil
+	return string(stdout), nil
 }
 
 // validateMagoCommands checks that every configured command is one mago
