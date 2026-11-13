@@ -3,7 +3,6 @@ package diagnostics
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -37,20 +36,17 @@ func (dp *PhpLint) Name() string {
 	return PhpLintProviderName
 }
 
-func (dp *PhpLint) Analyze(ctx context.Context, filePath string) ([]protocol.Diagnostic, error) {
+func (dp *PhpLint) Analyze(ctx context.Context, file File) ([]protocol.Diagnostic, error) {
 	var diagnostics []protocol.Diagnostic
 
-	projectRoot := utils.FindProjectRoot(filePath)
-	relativeFilePath, _ := filepath.Rel(projectRoot, filePath)
-
-	if utils.IsPathExcluded(relativeFilePath, dp.config.ExcludePaths) {
+	if utils.IsPathExcluded(file.RelativePath, dp.config.ExcludePaths) {
 		return diagnostics, nil
 	}
 
 	result := container.RunCommandInContainer(
 		ctx,
 		dp.config.Container,
-		fmt.Sprintf("%s -l %s 2>&1", utils.ShellQuote(dp.config.Path), utils.ShellQuote(relativeFilePath)),
+		fmt.Sprintf("%s -l %s 2>&1", utils.ShellQuote(dp.config.Path), utils.ShellQuote(file.RelativePath)),
 	)
 
 	return dp.diagnosticsFromOutput(string(result.Stdout), result)

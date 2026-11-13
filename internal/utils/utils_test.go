@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cristianradulescu/php-diagls/internal/config"
 	"github.com/cristianradulescu/php-diagls/internal/utils"
 	"go.lsp.dev/protocol"
 )
@@ -70,70 +69,99 @@ func TestURIToPath(t *testing.T) {
 	}
 }
 
-func TestFindProjectRoot(t *testing.T) {
-	// Create temporary directory structure
-	tempDir := t.TempDir()
-
-	// Create nested directory structure
-	projectRoot := filepath.Join(tempDir, "project")
-	subDir := filepath.Join(projectRoot, "src", "deep", "nested")
-	if err := os.MkdirAll(subDir, 0755); err != nil {
-		t.Fatalf("Failed to create test directories: %v", err)
-	}
-
-	// Create config file in project root
-	configPath := filepath.Join(projectRoot, config.ConfigFileName)
-	configContent := `{"diagnosticsProviders": {}}`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("Failed to create config file: %v", err)
-	}
-
+func TestRelativeToRoot(t *testing.T) {
+	sep := string(filepath.Separator)
 	tests := []struct {
-		name         string
-		filePath     string
-		expectedRoot string
+		name     string
+		root     string
+		filePath string
+		wantRel  string
+		wantOk   bool
 	}{
-		{
-			name:         "file in project root",
-			filePath:     filepath.Join(projectRoot, "main.php"),
-			expectedRoot: projectRoot,
-		},
-		{
-			name:         "file in subdirectory",
-			filePath:     filepath.Join(projectRoot, "src", "file.php"),
-			expectedRoot: projectRoot,
-		},
-		{
-			name:         "file in deep nested directory",
-			filePath:     filepath.Join(subDir, "file.php"),
-			expectedRoot: projectRoot,
-		},
-		{
-			name:         "file outside project",
-			filePath:     filepath.Join(tempDir, "outside.php"),
-			expectedRoot: tempDir,
-		},
+		{name: "file at root", root: "/proj", filePath: "/proj/a.php", wantRel: "a.php", wantOk: true},
+		{name: "nested file", root: "/proj", filePath: "/proj/src/Deep/A.php", wantRel: filepath.Join("src", "Deep", "A.php"), wantOk: true},
+		{name: "root with trailing separator", root: "/proj/", filePath: "/proj/src/a.php", wantRel: filepath.Join("src", "a.php"), wantOk: true},
+		{name: "unclean root", root: "/proj/src/..", filePath: "/proj/a.php", wantRel: "a.php", wantOk: true},
+		{name: "dot-dot staying inside", root: "/proj", filePath: "/proj/src/../lib/a.php", wantRel: filepath.Join("lib", "a.php"), wantOk: true},
+		{name: "name starting with dots", root: "/proj", filePath: "/proj/..a.php", wantRel: "..a.php", wantOk: true},
+		{name: "filesystem root as project root", root: "/", filePath: "/p/a.php", wantRel: filepath.Join("p", "a.php"), wantOk: true},
+		{name: "root itself", root: "/proj", filePath: "/proj", wantOk: false},
+		{name: "root itself with trailing separator", root: "/proj", filePath: "/proj" + sep, wantOk: false},
+		{name: "sibling with common prefix", root: "/proj", filePath: "/project2/x.php", wantOk: false},
+		{name: "parent directory", root: "/proj/sub", filePath: "/proj/a.php", wantOk: false},
+		{name: "unrelated directory", root: "/proj", filePath: "/tmp/Foo.php", wantOk: false},
+		{name: "dot-dot escaping root", root: "/proj", filePath: "/proj/src/../../etc/a.php", wantOk: false},
+		{name: "dot-dot escaping to a common-prefix sibling", root: "/proj", filePath: "/proj/../proj2/a.php", wantOk: false},
+		{name: "relative file path", root: "/proj", filePath: "a.php", wantOk: false},
+		{name: "relative file path with dot-dot", root: "/proj", filePath: "../proj/a.php", wantOk: false},
+		{name: "relative root", root: "proj", filePath: "proj/a.php", wantOk: false},
+		{name: "empty root", root: "", filePath: "/proj/a.php", wantOk: false},
+		{name: "empty file path", root: "/proj", filePath: "", wantOk: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := utils.FindProjectRoot(tt.filePath)
-			if result != tt.expectedRoot {
-				t.Errorf("FindProjectRoot(%s) = %s; expected %s", tt.filePath, result, tt.expectedRoot)
+			rel, ok := utils.RelativeToRoot(tt.root, tt.filePath)
+			if ok != tt.wantOk || rel != tt.wantRel {
+				t.Errorf("RelativeToRoot(%q, %q) = (%q, %v); want (%q, %v)", tt.root, tt.filePath, rel, ok, tt.wantRel, tt.wantOk)
 			}
 		})
 	}
 }
 
-func TestFindProjectRoot_NoConfig(t *testing.T) {
-	tempDir := t.TempDir()
-	filePath := filepath.Join(tempDir, "test.php")
-	expectedRoot := tempDir
+func TestRelativeToRoot_Symlinks(t *testing.T) {
+	base := t.TempDir()
+	project := filepath.Join(base, "project")
+	if err := os.MkdirAll(filepath.Join(project, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, "src", "A.php"), []byte("<?php"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.Mkdir(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// link -> project: the same project reached through a symlink.
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(project, link); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+	// project/ext -> outside: a link inside the project leading out of it.
+	if err := os.Symlink(outside, filepath.Join(project, "ext")); err != nil {
+		t.Fatal(err)
+	}
+	// elsewhere -> outside: a link outside the project to another directory.
+	if err := os.Symlink(outside, filepath.Join(base, "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
 
-	result := utils.FindProjectRoot(filePath)
-	if result != expectedRoot {
-		t.Errorf("FindProjectRoot(%s) = %s; expected %s (file directory when no config found)",
-			filePath, result, expectedRoot)
+	srcA := filepath.Join("src", "A.php")
+	tests := []struct {
+		name     string
+		root     string
+		filePath string
+		wantRel  string
+		wantOk   bool
+	}{
+		{name: "file via symlink, root resolved", root: project, filePath: filepath.Join(link, "src", "A.php"), wantRel: srcA, wantOk: true},
+		{name: "file resolved, root via symlink", root: link, filePath: filepath.Join(project, "src", "A.php"), wantRel: srcA, wantOk: true},
+		{name: "missing file via symlink", root: project, filePath: filepath.Join(link, "src", "New", "B.php"), wantRel: filepath.Join("src", "New", "B.php"), wantOk: true},
+		{name: "missing file, root via symlink", root: link, filePath: filepath.Join(project, "C.php"), wantRel: "C.php", wantOk: true},
+		{name: "root via symlink, file via the same symlink", root: link, filePath: filepath.Join(link, "src", "A.php"), wantRel: srcA, wantOk: true},
+		{name: "lexically inside through a link leading out", root: project, filePath: filepath.Join(project, "ext", "X.php"), wantRel: filepath.Join("ext", "X.php"), wantOk: true},
+		{name: "outside file via another symlink", root: project, filePath: filepath.Join(base, "elsewhere", "X.php"), wantOk: false},
+		{name: "symlinked root itself", root: project, filePath: link, wantOk: false},
+		{name: "missing root", root: filepath.Join(base, "gone"), filePath: filepath.Join(project, "src", "A.php"), wantOk: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rel, ok := utils.RelativeToRoot(tt.root, tt.filePath)
+			if ok != tt.wantOk || rel != tt.wantRel {
+				t.Errorf("RelativeToRoot(%q, %q) = (%q, %v); want (%q, %v)", tt.root, tt.filePath, rel, ok, tt.wantRel, tt.wantOk)
+			}
+		})
 	}
 }
 

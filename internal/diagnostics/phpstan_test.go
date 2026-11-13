@@ -99,7 +99,7 @@ func TestPhpStan_Analyze(t *testing.T) {
 
 	// Create a temporary PHP file for testing
 	tmpDir := t.TempDir()
-	testFile := tmpDir + "/test.php"
+	testFile := diagnostics.File{Path: tmpDir + "/test.php", RelativePath: "test.php"}
 
 	// Test with non-existent container - should handle gracefully
 	diagnostics, err := analyzer.Analyze(t.Context(), testFile)

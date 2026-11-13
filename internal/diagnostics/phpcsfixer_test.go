@@ -171,7 +171,8 @@ echo "Hello World";
 
 	// This test documents the expected behavior when Docker is not available
 	// The provider should return an empty slice, not an error
-	diagnostics, err := provider.Analyze(t.Context(), tmpFile)
+	file := diagnostics.File{Path: tmpFile, RelativePath: "test.php"}
+	diagnostics, err := provider.Analyze(t.Context(), file)
 
 	if err == nil {
 		t.Error("Analyze should report an error when the container is unavailable")
@@ -199,7 +200,7 @@ func TestPhpCsFixer_Format_NotEnabled(t *testing.T) {
 	provider := diagnostics.NewPhpCsFixer(providerConfig)
 
 	content := "<?php\necho 'test';\n"
-	result, err := provider.Format(t.Context(), "/tmp/test.php", content)
+	result, err := provider.Format(t.Context(), tmpTestFile, content)
 
 	if err == nil {
 		t.Error("Format should return error when formatting is disabled")
@@ -228,7 +229,7 @@ func TestPhpCsFixer_Format_Timeout(t *testing.T) {
 	content := "<?php\necho 'test';\n"
 
 	start := time.Now()
-	result, err := provider.Format(t.Context(), "/tmp/test.php", content)
+	result, err := provider.Format(t.Context(), tmpTestFile, content)
 	duration := time.Since(start)
 
 	// Should fail since container doesn't exist
@@ -263,7 +264,7 @@ func TestPhpCsFixer_Format_ContextCancellation(t *testing.T) {
 	cancel()
 
 	content := "<?php\necho 'test';\n"
-	result, err := provider.Format(ctx, "/tmp/test.php", content)
+	result, err := provider.Format(ctx, tmpTestFile, content)
 
 	if err == nil {
 		t.Error("Format should return error when context is cancelled")
@@ -560,6 +561,10 @@ func TestPhpCsFixer_Format_ExpectedBehavior(t *testing.T) {
 }
 
 // Helper functions for testing
+
+// tmpTestFile is a file as the server would resolve it for a project rooted
+// at /tmp.
+var tmpTestFile = diagnostics.File{Path: "/tmp/test.php", RelativePath: "test.php"}
 
 func createTempFile(t *testing.T, content string) string {
 	t.Helper()

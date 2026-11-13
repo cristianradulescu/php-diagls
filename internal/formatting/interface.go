@@ -1,6 +1,10 @@
 package formatting
 
-import "context"
+import (
+	"context"
+
+	"github.com/cristianradulescu/php-diagls/internal/diagnostics"
+)
 
 // FormattingProvider defines the interface for document formatting providers
 type FormattingProvider interface {
@@ -11,5 +15,5 @@ type FormattingProvider interface {
 	Name() string
 
 	// Format applies formatting to the given file content and returns the formatted content
-	Format(ctx context.Context, filePath string, content string) (string, error)
+	Format(ctx context.Context, file diagnostics.File, content string) (string, error)
 }

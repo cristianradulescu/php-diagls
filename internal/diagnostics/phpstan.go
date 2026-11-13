@@ -46,12 +46,10 @@ func (dp *PhpStan) Name() string {
 	return PhpStanProviderName
 }
 
-func (dp *PhpStan) Analyze(ctx context.Context, filePath string) ([]protocol.Diagnostic, error) {
+func (dp *PhpStan) Analyze(ctx context.Context, file File) ([]protocol.Diagnostic, error) {
 	var diagnostics []protocol.Diagnostic
 
-	projectRoot := utils.FindProjectRoot(filePath)
-	relativeFilePath, _ := filepath.Rel(projectRoot, filePath)
-
+	relativeFilePath := file.RelativePath
 	if utils.IsPathExcluded(relativeFilePath, dp.config.ExcludePaths) {
 		return diagnostics, nil
 	}

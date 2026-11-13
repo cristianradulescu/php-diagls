@@ -9,6 +9,10 @@ import (
 	"github.com/cristianradulescu/php-diagls/internal/formatting"
 )
 
+// tmpTestFile is the file the formatting tests format, as the server would
+// resolve it for a project rooted at /tmp.
+var tmpTestFile = diagnostics.File{Path: "/tmp/test.php", RelativePath: "test.php"}
+
 func TestNewFormattingProvider_PhpCsFixer(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -107,7 +111,7 @@ func TestNewFormattingProvider_PhpCsFixer(t *testing.T) {
 					// Verify Format method exists and returns expected behavior
 					// Since we don't have Docker, we expect it to fail but not panic
 					content := "<?php echo 'test';"
-					result, err := provider.Format(t.Context(), "/tmp/test.php", content)
+					result, err := provider.Format(t.Context(), tmpTestFile, content)
 					if err == nil {
 						t.Log("Format succeeded (Docker available)")
 					} else {
@@ -365,7 +369,7 @@ func TestLoadFormattingProviders_ProvidersAreUsable(t *testing.T) {
 
 	// Verify Format method is callable (even if it fails without Docker)
 	content := "<?php echo 'test';"
-	result, err := provider.Format(t.Context(), "/tmp/test.php", content)
+	result, err := provider.Format(t.Context(), tmpTestFile, content)
 
 	// Without Docker, we expect an error, but the provider should handle it gracefully
 	if err == nil {
@@ -417,7 +421,7 @@ func TestFormattingProvider_InterfaceCompliance(t *testing.T) {
 	t.Run("Format method", func(t *testing.T) {
 		// Should not panic when called
 		content := "<?php\necho 'test';\n"
-		result, err := provider.Format(t.Context(), "/tmp/test.php", content)
+		result, err := provider.Format(t.Context(), tmpTestFile, content)
 
 		// Result should never be empty (either formatted or original)
 		if result == "" && err != nil {
@@ -428,7 +432,7 @@ func TestFormattingProvider_InterfaceCompliance(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel() // Cancel immediately
 
-		result, err = provider.Format(ctx, "/tmp/test.php", content)
+		result, err = provider.Format(ctx, tmpTestFile, content)
 		if err == nil {
 			t.Log("Format completed before context cancellation (fast execution)")
 		} else {
@@ -499,7 +503,7 @@ func TestNewFormattingProvider_Mago(t *testing.T) {
 	// Without the container the command fails; the original content must
 	// come back untouched alongside the error.
 	content := "<?php echo 'test';"
-	result, err := provider.Format(t.Context(), "/tmp/test.php", content)
+	result, err := provider.Format(t.Context(), tmpTestFile, content)
 	if err == nil {
 		t.Error("Expected an error when the container is unavailable")
 	}

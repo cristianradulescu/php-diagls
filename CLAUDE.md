@@ -25,7 +25,9 @@ implementing the `DiagnosticsProvider` interface in `main.go`) →
 whichever diagnostics provider has `Format.Enabled` (phpcsfixer or mago)
 behind a separate `FormattingProvider` interface.
 
-Adding a new diagnostics provider: implement `Id/Name/Analyze`, register it
+Adding a new diagnostics provider: implement `Id/Name/Analyze` (`Analyze`
+gets a `diagnostics.File` with the absolute host path and the path relative
+to the project root; pass the relative one to the tool), register it
 in the switch in `internal/diagnostics/main.go` (`NewDiagnosticsProvider`),
 and if it needs formatting support, also implement `CanFormat`/`Format` and
 add a case in `internal/formatting/factory.go`. Update
@@ -40,6 +42,17 @@ the schema).
   calls `os.Exit(0)` silently (no client-visible error). Diagnostics/format
   providers are cached after first load — editing `.php-diagls.json` has no
   effect until the LSP session is restarted.
+- **The project root is the directory the config was loaded from**
+  (`config.Config.ProjectRoot`, absolute). Tools run with the container's
+  working directory assumed to be that root, so the server
+  (`Server.projectFile`, via `utils.RelativeToRoot`) resolves each file
+  against it once and hands providers a `diagnostics.File` with the relative
+  path; providers never discover a root themselves. Files outside the root
+  (other checkouts, stubs, sibling repos) are skipped with only a log line:
+  diagnostics publish an empty list, formatting returns no edits. Nested
+  `.php-diagls.json` files are ignored. `RelativeToRoot` compares paths
+  lexically first and falls back to resolving symlinks on both sides (a
+  missing file via its nearest existing ancestor).
 - **Explicit file paths bypass php-cs-fixer's own `Finder`/`exclude()`
   config.** Because php-diagls always invokes `php-cs-fixer fix <path> ...`
   with an explicit file argument (never bare `fix` for discovery), the

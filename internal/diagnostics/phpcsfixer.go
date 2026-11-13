@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -57,12 +56,10 @@ func (dp *PhpCsFixer) Name() string {
 	return PhpCsFixerProviderName
 }
 
-func (dp *PhpCsFixer) Analyze(ctx context.Context, filePath string) ([]protocol.Diagnostic, error) {
+func (dp *PhpCsFixer) Analyze(ctx context.Context, file File) ([]protocol.Diagnostic, error) {
 	var diagnostics []protocol.Diagnostic
 
-	projectRoot := utils.FindProjectRoot(filePath)
-	relativeFilePath, _ := filepath.Rel(projectRoot, filePath)
-
+	relativeFilePath := file.RelativePath
 	if utils.IsPathExcluded(relativeFilePath, dp.config.ExcludePaths) {
 		return diagnostics, nil
 	}
@@ -468,14 +465,12 @@ func (dp *PhpCsFixer) CanFormat() bool {
 	return dp.config.Format.Enabled
 }
 
-func (dp *PhpCsFixer) Format(ctx context.Context, filePath string, content string) (string, error) {
+func (dp *PhpCsFixer) Format(ctx context.Context, file File, content string) (string, error) {
 	if !dp.CanFormat() {
 		return content, fmt.Errorf("formatting is not enabled for %s", dp.Name())
 	}
 
-	projectRoot := utils.FindProjectRoot(filePath)
-	relativeFilePath, _ := filepath.Rel(projectRoot, filePath)
-	if utils.IsPathExcluded(relativeFilePath, dp.config.ExcludePaths) {
+	if utils.IsPathExcluded(file.RelativePath, dp.config.ExcludePaths) {
 		return content, nil
 	}
 

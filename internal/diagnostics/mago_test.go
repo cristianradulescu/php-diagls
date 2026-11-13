@@ -55,7 +55,7 @@ func TestMago_Analyze(t *testing.T) {
 				Commands:  tt.commands,
 			})
 
-			diags, err := provider.Analyze(t.Context(), t.TempDir()+"/test.php")
+			diags, err := provider.Analyze(t.Context(), diagnostics.File{Path: t.TempDir() + "/test.php", RelativePath: "test.php"})
 
 			// The container doesn't exist, so every configured command must
 			// fail and be reported, not silently yield a clean file.
@@ -87,7 +87,7 @@ func TestMago_Analyze_ExcludedPath(t *testing.T) {
 		ExcludePaths: []string{"*.php"},
 	})
 
-	diags, err := provider.Analyze(t.Context(), t.TempDir()+"/test.php")
+	diags, err := provider.Analyze(t.Context(), diagnostics.File{Path: t.TempDir() + "/test.php", RelativePath: "test.php"})
 	if err != nil {
 		t.Errorf("Excluded file should not run mago, got error: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestMago_Format_Disabled(t *testing.T) {
 		t.Error("CanFormat should be false when format.enabled is not set")
 	}
 	content := "<?php echo 1;"
-	result, err := provider.Format(t.Context(), "/tmp/test.php", content)
+	result, err := provider.Format(t.Context(), diagnostics.File{Path: "/tmp/test.php", RelativePath: "test.php"}, content)
 	if err == nil {
 		t.Error("Format should fail when formatting is disabled")
 	}

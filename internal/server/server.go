@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -526,6 +525,12 @@ func (s *Server) formatDocument(ctx context.Context, reply jsonrpc2.Replier, par
 	go func() {
 		filePath := utils.URIToPath(uri)
 
+		file, ok := s.projectFile(filePath, "formatting")
+		if !ok {
+			_ = reply(ctx, []protocol.TextEdit{}, nil)
+			return
+		}
+
 		content, exists := s.getDocumentContent(uri)
 		if !exists {
 			fileContent, err := os.ReadFile(filePath)
@@ -543,7 +548,7 @@ func (s *Server) formatDocument(ctx context.Context, reply jsonrpc2.Replier, par
 		}
 
 		provider := formattingProviders[0]
-		formattedContent, err := provider.Format(ctx, filePath, content)
+		formattedContent, err := provider.Format(ctx, file, content)
 		if err != nil {
 			log.Printf("%s%s Formatting failed: %v", logging.LogTagLSP, logging.LogTagServer, err)
 			_ = reply(ctx, []protocol.TextEdit{}, nil)
@@ -630,21 +635,27 @@ func (s *Server) loadDiagnosticsProviders() []diagnostics.DiagnosticsProvider {
 // and merges their diagnostics. It also returns the names of providers that
 // were cut short by ctx's deadline (sorted); their partial results are
 // dropped and they are not reported as failures here, since the caller
-// decides what a timeout means for the file.
+// decides what a timeout means for the file. A file outside the project root
+// gets no diagnostics, without running any provider.
 func (s *Server) collectDiagnostics(ctx context.Context, filePath string) ([]protocol.Diagnostic, []string) {
-	var diagnostics []protocol.Diagnostic
+	var diags []protocol.Diagnostic
 	var timedOut []string
 
 	ignoredDirs := []string{"/vendor/", "/var/cache/"}
 	for _, dir := range ignoredDirs {
 		if strings.Contains(filePath, dir) {
-			return diagnostics, nil
+			return diags, nil
 		}
+	}
+
+	file, ok := s.projectFile(filePath, "diagnostics")
+	if !ok {
+		return diags, nil
 	}
 
 	providers := s.loadDiagnosticsProviders()
 	if len(providers) == 0 {
-		return diagnostics, nil
+		return diags, nil
 	}
 
 	var wg sync.WaitGroup
@@ -656,7 +667,7 @@ func (s *Server) collectDiagnostics(ctx context.Context, filePath string) ([]pro
 		go func() {
 			defer wg.Done()
 
-			providerDiagnostics, err := p.Analyze(ctx, filePath)
+			providerDiagnostics, err := p.Analyze(ctx, file)
 
 			switch {
 			case providerTimedOut(ctx, err):
@@ -677,14 +688,29 @@ func (s *Server) collectDiagnostics(ctx context.Context, filePath string) ([]pro
 			}
 
 			mu.Lock()
-			diagnostics = append(diagnostics, providerDiagnostics...)
+			diags = append(diags, providerDiagnostics...)
 			mu.Unlock()
 		}()
 	}
 	wg.Wait()
 
 	sort.Strings(timedOut)
-	return diagnostics, timedOut
+	return diags, timedOut
+}
+
+// projectFile resolves filePath against the project root the config was
+// loaded from. Tools run in the container with that root as their working
+// directory, so a file outside it can't be handed to them: ok is false and
+// the skip is only logged (purpose names what is skipped), since such files
+// are routinely opened (other checkouts, stubs, go-to-definition targets)
+// and are not an error the user needs to see.
+func (s *Server) projectFile(filePath, purpose string) (diagnostics.File, bool) {
+	rel, ok := utils.RelativeToRoot(s.serverConfig.ProjectRoot, filePath)
+	if !ok {
+		log.Printf("%s%s Skipping %s for %s: not inside the project root %q", logging.LogTagLSP, logging.LogTagServer, purpose, filePath, s.serverConfig.ProjectRoot)
+		return diagnostics.File{}, false
+	}
+	return diagnostics.File{Path: filePath, RelativePath: rel}, true
 }
 
 // providerTimedOut reports whether a provider's Analyze, which returned err
@@ -730,7 +756,7 @@ func (s *Server) reportDiagnosticsTimeout(filePath string, providers []string) {
 	}
 
 	displayPath := filePath
-	if rel, err := filepath.Rel(utils.FindProjectRoot(filePath), filePath); err == nil {
+	if rel, ok := utils.RelativeToRoot(s.serverConfig.ProjectRoot, filePath); ok {
 		displayPath = rel
 	}
 

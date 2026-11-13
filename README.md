@@ -69,6 +69,8 @@ Create a `.php-diagls.json` file in your project root directory to configure the
 
 > **Note:** Tools like php-cs-fixer only apply their own `Finder`-based `exclude()`/`in()` rules when run **without** an explicit file argument. Since php-diagls always invokes the tool against a specific file, those excludes are never consulted — use the `excludePaths` option above to replicate them (e.g. mirror your `.php-cs-fixer.dist.php` Finder excludes here).
 
+> **Note:** The config is read once, from the root of the workspace your editor opens. That directory is the project root: tools run with it as their working directory in the container and are given file paths relative to it. PHP files outside it (another checkout, a stub, a file reached via go-to-definition) are skipped silently, and a `.php-diagls.json` in a subdirectory has no effect.
+
 ### Mago
 
 The `mago` provider runs [Mago](https://github.com/carthage-software/mago) inside the container. By default each file is checked with both `mago lint` and `mago analyze` (run concurrently); set `commands` to run only one of them. Diagnostics are reported with the source `mago lint` / `mago analyze` and the Mago issue code (e.g. `strict-types`, `invalid-argument`).

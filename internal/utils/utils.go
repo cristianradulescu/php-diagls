@@ -3,16 +3,15 @@ package utils
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"unicode"
 
-	"github.com/cristianradulescu/php-diagls/internal/config"
 	"go.lsp.dev/protocol"
 )
 
@@ -21,12 +20,6 @@ import (
 // (groups 3 and 4). A count is optional per the unified diff format and
 // defaults to 1 ("@@ -3 +3 @@", "@@ -1,3 +1 @@").
 var hunkHeaderRegexp = regexp.MustCompile(`@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@`)
-
-// projectRootCache memoizes FindProjectRoot by the file's starting directory.
-// The project root can't change during a session (config is loaded once at
-// initialize), so repeated analyses of the same file/directory don't need to
-// re-walk the filesystem with os.Stat every time.
-var projectRootCache sync.Map // map[string]string: starting dir -> resolved root
 
 // URIToPath converts a document URI to a local filesystem path, decoding
 // percent-escapes (e.g. "%20" -> " "). Unlike protocol.DocumentURI.Filename it
@@ -48,37 +41,71 @@ func URIToPath(uri protocol.DocumentURI) string {
 	return parsed.Host + parsed.Path
 }
 
-// Find the project root directory by looking for the config file
-func FindProjectRoot(filePath string) string {
-	startDir := filepath.Dir(filePath)
-	if cached, ok := projectRootCache.Load(startDir); ok {
-		return cached.(string)
+// RelativeToRoot returns filePath relative to root, the project root the
+// server loaded its config from (and the tools' working directory inside the
+// container). ok is false when filePath is not strictly inside root: outside
+// it (including a sibling such as /proj2 for root /proj), root itself, on
+// another volume, or when either path is empty or not absolute.
+//
+// Paths are compared lexically first (after cleaning, so "src/../a.php"
+// works and "src/../../x.php" does not escape). Only if that fails are
+// symlinks resolved on both sides, so a file the editor reaches through a
+// symlink to the project (or a root given through one) is still found. A
+// file that doesn't exist (yet) is resolved through its nearest existing
+// ancestor. A path that is lexically inside root is accepted as is, even if
+// a symlink below root points elsewhere: that is the path the tools see.
+func RelativeToRoot(root, filePath string) (rel string, ok bool) {
+	if rel, ok := relativeInside(root, filePath); ok {
+		return rel, true
+	}
+	if root == "" || filePath == "" || !filepath.IsAbs(root) || !filepath.IsAbs(filePath) {
+		return "", false
 	}
 
-	root := findProjectRoot(startDir)
-	projectRootCache.Store(startDir, root)
-	return root
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false
+	}
+	resolvedFile, err := evalSymlinksAllowMissing(filePath)
+	if err != nil {
+		return "", false
+	}
+	return relativeInside(resolvedRoot, resolvedFile)
 }
 
-func findProjectRoot(startDir string) string {
-	dir := startDir
-
-	for {
-		configPath := filepath.Join(dir, config.ConfigFileName)
-		if _, err := os.Stat(configPath); err == nil {
-			return dir
-		}
-
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			// Reached filesystem root
-			break
-		}
-		dir = parent
+// relativeInside is the lexical part of RelativeToRoot.
+func relativeInside(root, path string) (string, bool) {
+	if root == "" || path == "" || !filepath.IsAbs(root) || !filepath.IsAbs(path) {
+		return "", false
 	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(path))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
 
-	// If no config found, use the starting directory
-	return startDir
+// evalSymlinksAllowMissing is filepath.EvalSymlinks for a clean absolute
+// path that may not exist: it resolves the nearest existing ancestor and
+// appends the missing components unchanged.
+func evalSymlinksAllowMissing(path string) (string, error) {
+	path = filepath.Clean(path)
+	var missing []string
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return resolved, nil
+		}
+		parent := filepath.Dir(path)
+		if !errors.Is(err, fs.ErrNotExist) || parent == path {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(path))
+		path = parent
+	}
 }
 
 // IsPathExcluded reports whether relativePath (a project-root-relative path,

@@ -79,17 +79,14 @@ func (dp *Mago) Name() string {
 // Analyze runs each configured mago command (lint and/or analyze) against
 // the file concurrently and merges their diagnostics. A failing command
 // doesn't discard the other's diagnostics; its error is returned alongside.
-func (dp *Mago) Analyze(ctx context.Context, filePath string) ([]protocol.Diagnostic, error) {
-	projectRoot := utils.FindProjectRoot(filePath)
-	relativeFilePath, _ := filepath.Rel(projectRoot, filePath)
-
-	if utils.IsPathExcluded(relativeFilePath, dp.config.ExcludePaths) {
+func (dp *Mago) Analyze(ctx context.Context, file File) ([]protocol.Diagnostic, error) {
+	if utils.IsPathExcluded(file.RelativePath, dp.config.ExcludePaths) {
 		return nil, nil
 	}
 
 	// mago reports byte offsets; the file on disk is what it analyzed, so
 	// read it once to turn those into LSP line/character positions.
-	content, _ := os.ReadFile(filePath)
+	content, _ := os.ReadFile(file.Path)
 
 	results := make([][]protocol.Diagnostic, len(dp.commands))
 	errs := make([]error, len(dp.commands))
@@ -98,7 +95,7 @@ func (dp *Mago) Analyze(ctx context.Context, filePath string) ([]protocol.Diagno
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], errs[i] = dp.runCommand(ctx, command, relativeFilePath, content)
+			results[i], errs[i] = dp.runCommand(ctx, command, file.RelativePath, content)
 		}()
 	}
 	wg.Wait()
@@ -292,7 +289,7 @@ func (dp *Mago) CanFormat() bool {
 // Format pipes content through `mago format --stdin-input`, which prints the
 // formatted file to stdout. --stdin-filepath lets mago apply its own
 // formatter/source excludes to the buffer.
-func (dp *Mago) Format(ctx context.Context, filePath string, content string) (string, error) {
+func (dp *Mago) Format(ctx context.Context, file File, content string) (string, error) {
 	if !dp.CanFormat() {
 		return content, fmt.Errorf("formatting is not enabled for %s", dp.Name())
 	}
@@ -300,9 +297,7 @@ func (dp *Mago) Format(ctx context.Context, filePath string, content string) (st
 		return content, nil
 	}
 
-	projectRoot := utils.FindProjectRoot(filePath)
-	relativeFilePath, _ := filepath.Rel(projectRoot, filePath)
-	if utils.IsPathExcluded(relativeFilePath, dp.config.ExcludePaths) {
+	if utils.IsPathExcluded(file.RelativePath, dp.config.ExcludePaths) {
 		return content, nil
 	}
 
@@ -316,7 +311,7 @@ func (dp *Mago) Format(ctx context.Context, filePath string, content string) (st
 		defer cancel()
 	}
 
-	cmd := fmt.Sprintf("%s%s format --stdin-input --stdin-filepath=%s", utils.ShellQuote(dp.config.Path), dp.configArg(), utils.ShellQuote(relativeFilePath))
+	cmd := fmt.Sprintf("%s%s format --stdin-input --stdin-filepath=%s", utils.ShellQuote(dp.config.Path), dp.configArg(), utils.ShellQuote(file.RelativePath))
 	result := container.RunCommandInContainer(ctx, dp.config.Container, cmd, content)
 
 	if result.Err != nil {

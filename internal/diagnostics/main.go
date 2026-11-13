@@ -9,10 +9,21 @@ import (
 	"go.lsp.dev/protocol"
 )
 
+// File is a file to analyze or format, as resolved by the server against the
+// project root (the directory the config was loaded from). Providers never
+// work out the root themselves.
+type File struct {
+	// Path is the file's absolute path on the host.
+	Path string
+	// RelativePath is Path relative to the project root, which is the tools'
+	// working directory inside the container. It is always inside the root.
+	RelativePath string
+}
+
 type DiagnosticsProvider interface {
 	Id() string
 	Name() string
-	Analyze(ctx context.Context, filePath string) ([]protocol.Diagnostic, error)
+	Analyze(ctx context.Context, file File) ([]protocol.Diagnostic, error)
 }
 
 func NewDiagnosticsProvider(providerId string, providerConfig config.DiagnosticsProvider) (DiagnosticsProvider, error) {

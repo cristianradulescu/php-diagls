@@ -18,7 +18,12 @@ const (
 type Config struct {
 	RawData              json.RawMessage
 	DiagnosticsProviders map[string]DiagnosticsProvider
-	initialized          bool
+	// ProjectRoot is the absolute, cleaned directory the config was loaded
+	// from. It is the only project root: tools run with it as their working
+	// directory in the container and get file paths relative to it, and
+	// files outside it are neither analyzed nor formatted.
+	ProjectRoot string
+	initialized bool
 }
 
 type FormatConfig struct {
@@ -43,6 +48,11 @@ func (config *Config) IsInitialized() bool {
 }
 
 func (config *Config) LoadConfig(projectRoot string) (*Config, error) {
+	projectRoot, err := filepath.Abs(projectRoot)
+	if err != nil {
+		return config, fmt.Errorf("failed to resolve project root: %w", err)
+	}
+
 	configPath := filepath.Join(projectRoot, ConfigFileName)
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		return config, fmt.Errorf("config file not found: %s", configPath)
@@ -69,6 +79,7 @@ func (config *Config) LoadConfig(projectRoot string) (*Config, error) {
 
 	config.RawData = rawData
 	config.DiagnosticsProviders = diagnosticsProvidersData
+	config.ProjectRoot = projectRoot
 	config.initialized = true
 
 	return config, nil

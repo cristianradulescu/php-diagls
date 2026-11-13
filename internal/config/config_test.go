@@ -264,6 +264,41 @@ func TestConfig_IsInitialized(t *testing.T) {
 	}
 }
 
+func TestConfig_LoadConfigRecordsAbsoluteProjectRoot(t *testing.T) {
+	tempDir := t.TempDir()
+	projectDir := filepath.Join(tempDir, "project")
+	if err := os.Mkdir(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configContent := `{"diagnosticsProviders": {}}`
+	if err := os.WriteFile(filepath.Join(projectDir, config.ConfigFileName), []byte(configContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		root string
+	}{
+		{name: "absolute", root: projectDir},
+		{name: "trailing separator", root: projectDir + string(filepath.Separator)},
+		{name: "unclean", root: filepath.Join(projectDir, "src") + string(filepath.Separator) + ".."},
+		{name: "relative to cwd", root: "project"},
+	}
+
+	t.Chdir(tempDir)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := (&config.Config{}).LoadConfig(tt.root)
+			if err != nil {
+				t.Fatalf("LoadConfig(%q) failed: %v", tt.root, err)
+			}
+			if cfg.ProjectRoot != projectDir {
+				t.Errorf("ProjectRoot = %q, want %q", cfg.ProjectRoot, projectDir)
+			}
+		})
+	}
+}
+
 func TestConstants(t *testing.T) {
 	if config.Name == "" {
 		t.Error("Name constant should not be empty")

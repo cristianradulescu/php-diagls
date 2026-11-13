@@ -99,24 +99,24 @@ func (c *fakeConn) messages() []string {
 // fakeProvider is a scriptable DiagnosticsProvider.
 type fakeProvider struct {
 	id      string
-	analyze func(ctx context.Context, filePath string) ([]protocol.Diagnostic, error)
+	analyze func(ctx context.Context, file diagnostics.File) ([]protocol.Diagnostic, error)
 }
 
 func (p *fakeProvider) Id() string   { return p.id }
 func (p *fakeProvider) Name() string { return p.id }
-func (p *fakeProvider) Analyze(ctx context.Context, filePath string) ([]protocol.Diagnostic, error) {
-	return p.analyze(ctx, filePath)
+func (p *fakeProvider) Analyze(ctx context.Context, file diagnostics.File) ([]protocol.Diagnostic, error) {
+	return p.analyze(ctx, file)
 }
 
 // fakeFormatter is a scriptable FormattingProvider.
 type fakeFormatter struct {
-	format func(ctx context.Context, filePath, content string) (string, error)
+	format func(ctx context.Context, file diagnostics.File, content string) (string, error)
 }
 
 func (f *fakeFormatter) Id() string   { return "fake" }
 func (f *fakeFormatter) Name() string { return "fake" }
-func (f *fakeFormatter) Format(ctx context.Context, filePath, content string) (string, error) {
-	return f.format(ctx, filePath, content)
+func (f *fakeFormatter) Format(ctx context.Context, file diagnostics.File, content string) (string, error) {
+	return f.format(ctx, file, content)
 }
 
 // reply captures a single jsonrpc2 reply.
@@ -160,10 +160,13 @@ func diag(line uint32, msg string) protocol.Diagnostic {
 
 // newTestServer returns a server with providers already "loaded" (so no
 // docker validation happens) and the given diagnostics providers installed.
+// Its project root is the filesystem root, so every absolute test path is
+// inside the project; tests about the root set serverConfig.ProjectRoot.
 func newTestServer(t *testing.T, providers ...diagnostics.DiagnosticsProvider) (*Server, *fakeConn) {
 	t.Helper()
 	conn := newFakeConn()
 	s := New(conn)
+	s.serverConfig.ProjectRoot = string(filepath.Separator)
 	s.exit = func(code int) { t.Fatalf("unexpected exit(%d)", code) }
 	if providers == nil {
 		providers = []diagnostics.DiagnosticsProvider{}
@@ -264,6 +267,9 @@ func TestInitialize_LoadsConfigFromWorkspaceFolder(t *testing.T) {
 	if !s.serverConfig.IsInitialized() {
 		t.Error("config should be initialized")
 	}
+	if s.serverConfig.ProjectRoot != dir {
+		t.Errorf("project root = %q, want the workspace folder %q", s.serverConfig.ProjectRoot, dir)
+	}
 	if len(s.diagnosticsProviders) != 0 {
 		t.Errorf("disabled provider should not be loaded, got %d", len(s.diagnosticsProviders))
 	}
@@ -310,9 +316,9 @@ func TestDidOpen_CachesContentAndPublishesDiagnostics(t *testing.T) {
 	uri := fileURI(dir, "a.php")
 	var mu sync.Mutex
 	var seenPath string
-	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(_ context.Context, path string) ([]protocol.Diagnostic, error) {
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(_ context.Context, file diagnostics.File) ([]protocol.Diagnostic, error) {
 		mu.Lock()
-		seenPath = path
+		seenPath = file.Path
 		mu.Unlock()
 		return []protocol.Diagnostic{diag(3, "boom")}, nil
 	}})
@@ -340,7 +346,7 @@ func TestScheduleDiagnostics_DebouncesToSingleRun(t *testing.T) {
 	uri := fileURI(t.TempDir(), "a.php")
 	var mu sync.Mutex
 	runs := 0
-	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, string) ([]protocol.Diagnostic, error) {
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
 		mu.Lock()
 		runs++
 		mu.Unlock()
@@ -365,7 +371,7 @@ func TestScheduleDiagnostics_DebouncesToSingleRun(t *testing.T) {
 
 func TestDidSave_RunsImmediatelyAndSupersedesDebounced(t *testing.T) {
 	uri := fileURI(t.TempDir(), "a.php")
-	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, string) ([]protocol.Diagnostic, error) {
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
 		return []protocol.Diagnostic{diag(0, "x")}, nil
 	}})
 
@@ -391,7 +397,7 @@ func TestStaleGenerationIsDiscarded(t *testing.T) {
 	release := make(chan struct{})
 	var mu sync.Mutex
 	calls := 0
-	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ string) ([]protocol.Diagnostic, error) {
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ diagnostics.File) ([]protocol.Diagnostic, error) {
 		mu.Lock()
 		calls++
 		n := calls
@@ -422,7 +428,7 @@ func TestStaleGenerationIsDiscarded(t *testing.T) {
 
 func TestDidClose_ClearsStateAndDiagnostics(t *testing.T) {
 	uri := fileURI(t.TempDir(), "a.php")
-	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ string) ([]protocol.Diagnostic, error) {
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ diagnostics.File) ([]protocol.Diagnostic, error) {
 		<-ctx.Done()
 		return []protocol.Diagnostic{diag(0, "late")}, nil
 	}})
@@ -457,7 +463,7 @@ func TestDidClose_ClearsStateAndDiagnostics(t *testing.T) {
 
 func TestDidChange_UpdatesCacheWithoutAnalysis(t *testing.T) {
 	uri := fileURI(t.TempDir(), "a.php")
-	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, string) ([]protocol.Diagnostic, error) {
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
 		t.Error("didChange must not trigger analysis")
 		return nil, nil
 	}})
@@ -479,8 +485,8 @@ func TestDidChange_UpdatesCacheWithoutAnalysis(t *testing.T) {
 func TestDidChangeWatchedFiles(t *testing.T) {
 	dir := t.TempDir()
 	changed, deleted, other := fileURI(dir, "c.php"), fileURI(dir, "d.php"), fileURI(dir, "x.txt")
-	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(_ context.Context, path string) ([]protocol.Diagnostic, error) {
-		return []protocol.Diagnostic{diag(0, filepath.Base(path))}, nil
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(_ context.Context, file diagnostics.File) ([]protocol.Diagnostic, error) {
+		return []protocol.Diagnostic{diag(0, filepath.Base(file.Path))}, nil
 	}})
 
 	notify(t, s, protocol.MethodWorkspaceDidChangeWatchedFiles, protocol.DidChangeWatchedFilesParams{
@@ -501,14 +507,175 @@ func TestDidChangeWatchedFiles(t *testing.T) {
 	}
 }
 
+// ---- project root ---------------------------------------------------------------
+
+// initializedServer runs initialize for a workspace rooted at root (which
+// must hold a config) and then installs providers in place of the configured
+// ones, so the project root comes from initialize like in a real session.
+func initializedServer(t *testing.T, root string, providers ...diagnostics.DiagnosticsProvider) (*Server, *fakeConn) {
+	t.Helper()
+	conn := newFakeConn()
+	s := New(conn)
+	s.exit = func(code int) { t.Fatalf("unexpected exit(%d)", code) }
+	r := newReply()
+	call(t, s, protocol.MethodInitialize, protocol.InitializeParams{
+		WorkspaceFolders: []protocol.WorkspaceFolder{{URI: "file://" + root}},
+	}, r)
+	if r.err != nil {
+		t.Fatalf("initialize failed: %v", r.err)
+	}
+	s.diagnosticsProviders = providers
+	s.formattingProviders = []formatting.FormattingProvider{}
+	return s, conn
+}
+
+// projectLayout creates <base>/project (holding the workspace config, plus a
+// nested config in project/sub) and a sibling <base>/project2, and returns
+// base and the project root.
+func projectLayout(t *testing.T) (base, root string) {
+	t.Helper()
+	base = t.TempDir()
+	root = filepath.Join(base, "project")
+	for _, dir := range []string{filepath.Join(root, "sub", "src"), filepath.Join(base, "project2")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConfig(t, root)
+	writeConfig(t, filepath.Join(root, "sub"))
+	return base, root
+}
+
+func TestRunDiagnostics_ProjectRoot(t *testing.T) {
+	base, root := projectLayout(t)
+	tests := []struct {
+		name     string
+		filePath string
+		// wantRel is the path the provider must get; empty means the
+		// provider must not run at all.
+		wantRel string
+	}{
+		{name: "file at root", filePath: filepath.Join(root, "a.php"), wantRel: "a.php"},
+		{name: "nested config is not a root", filePath: filepath.Join(root, "sub", "src", "A.php"), wantRel: filepath.Join("sub", "src", "A.php")},
+		{name: "unrelated directory", filePath: filepath.Join(base, "Foo.php")},
+		{name: "sibling with common prefix", filePath: filepath.Join(base, "project2", "x.php")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []diagnostics.File
+			s, conn := initializedServer(t, root, &fakeProvider{id: "p", analyze: func(_ context.Context, file diagnostics.File) ([]protocol.Diagnostic, error) {
+				mu.Lock()
+				seen = append(seen, file)
+				mu.Unlock()
+				return []protocol.Diagnostic{diag(0, "found")}, errors.New("tool failed")
+			}})
+			uri := protocol.DocumentURI("file://" + tt.filePath)
+
+			notify(t, s, protocol.MethodTextDocumentDidOpen, protocol.DidOpenTextDocumentParams{
+				TextDocument: protocol.TextDocumentItem{URI: uri, Text: "<?php\n"},
+			})
+			conn.waitFor(t, 3*time.Second, func() bool { return len(conn.published(uri)) == 1 })
+
+			pub := conn.published(uri)[0]
+			msgs := conn.messages()
+			mu.Lock()
+			defer mu.Unlock()
+			if tt.wantRel == "" {
+				if len(seen) != 0 {
+					t.Errorf("provider must not run for a file outside the root, got %+v", seen)
+				}
+				// An empty list, not nothing: no stale diagnostics survive.
+				if pub.Diagnostics == nil || len(pub.Diagnostics) != 0 {
+					t.Errorf("expected an empty publish, got %#v", pub.Diagnostics)
+				}
+				if len(msgs) != 0 {
+					t.Errorf("a file outside the root must not message the user, got %v", msgs)
+				}
+				return
+			}
+			want := diagnostics.File{Path: tt.filePath, RelativePath: tt.wantRel}
+			if len(seen) != 1 || seen[0] != want {
+				t.Errorf("provider got %+v, want [%+v]", seen, want)
+			}
+			if len(pub.Diagnostics) != 1 || pub.Diagnostics[0].Message != "found" {
+				t.Errorf("unexpected diagnostics: %+v", pub.Diagnostics)
+			}
+			if len(msgs) != 1 || !strings.Contains(msgs[0], "tool failed") {
+				t.Errorf("provider errors inside the root are still reported, got %v", msgs)
+			}
+		})
+	}
+}
+
+func TestFormatting_ProjectRoot(t *testing.T) {
+	base, root := projectLayout(t)
+	tests := []struct {
+		name     string
+		filePath string
+		wantRel  string // empty: the formatter must not run
+	}{
+		{name: "file inside root", filePath: filepath.Join(root, "sub", "src", "A.php"), wantRel: filepath.Join("sub", "src", "A.php")},
+		{name: "unrelated directory", filePath: filepath.Join(base, "Foo.php")},
+		{name: "sibling with common prefix", filePath: filepath.Join(base, "project2", "x.php")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []diagnostics.File
+			s, conn := initializedServer(t, root)
+			s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, file diagnostics.File, content string) (string, error) {
+				mu.Lock()
+				seen = append(seen, file)
+				mu.Unlock()
+				return strings.ReplaceAll(content, "array()", "[]"), nil
+			}}}
+			uri := protocol.DocumentURI("file://" + tt.filePath)
+			s.setDocumentContent(uri, "<?php\n$a = array();\n")
+
+			r := newReply()
+			call(t, s, protocol.MethodTextDocumentFormatting, formatParams(uri), r)
+			r.wait(t)
+
+			r.mu.Lock()
+			edits, isEdits := r.result.([]protocol.TextEdit)
+			replyErr := r.err
+			r.mu.Unlock()
+			mu.Lock()
+			defer mu.Unlock()
+			if !isEdits || replyErr != nil {
+				t.Fatalf("expected edits and no error, got %#v err=%v", r.result, replyErr)
+			}
+			if msgs := conn.messages(); len(msgs) != 0 {
+				t.Errorf("formatting must not message the user, got %v", msgs)
+			}
+			if tt.wantRel == "" {
+				if len(edits) != 0 || len(seen) != 0 {
+					t.Errorf("expected no edits and no formatter call outside the root, got edits=%+v calls=%+v", edits, seen)
+				}
+				return
+			}
+			want := diagnostics.File{Path: tt.filePath, RelativePath: tt.wantRel}
+			if len(seen) != 1 || seen[0] != want {
+				t.Errorf("formatter got %+v, want [%+v]", seen, want)
+			}
+			if len(edits) != 1 || edits[0].NewText != "<?php\n$a = [];\n" {
+				t.Errorf("unexpected edits: %+v", edits)
+			}
+		})
+	}
+}
+
 // ---- collectDiagnostics ---------------------------------------------------------
 
 func TestCollectDiagnostics_MergesProvidersAndReportsErrors(t *testing.T) {
 	s, conn := newTestServer(t,
-		&fakeProvider{id: "ok", analyze: func(context.Context, string) ([]protocol.Diagnostic, error) {
+		&fakeProvider{id: "ok", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
 			return []protocol.Diagnostic{diag(1, "one")}, nil
 		}},
-		&fakeProvider{id: "partial", analyze: func(context.Context, string) ([]protocol.Diagnostic, error) {
+		&fakeProvider{id: "partial", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
 			return []protocol.Diagnostic{diag(2, "two")}, errors.New("config broken")
 		}},
 	)
@@ -528,7 +695,7 @@ func TestCollectDiagnostics_MergesProvidersAndReportsErrors(t *testing.T) {
 }
 
 func TestCollectDiagnostics_SilentOnCancellation(t *testing.T) {
-	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ string) ([]protocol.Diagnostic, error) {
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ diagnostics.File) ([]protocol.Diagnostic, error) {
 		return nil, ctx.Err()
 	}})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -610,10 +777,10 @@ func TestRunDiagnostics_TimeoutKeepsPreviousDiagnosticsAndWarnsOnce(t *testing.T
 			isSlow := func() bool { mu.Lock(); defer mu.Unlock(); return slow }
 
 			s, conn := newTestServer(t,
-				&fakeProvider{id: "fast", analyze: func(context.Context, string) ([]protocol.Diagnostic, error) {
+				&fakeProvider{id: "fast", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
 					return []protocol.Diagnostic{diag(1, "fast")}, nil
 				}},
-				&fakeProvider{id: "phpstan", analyze: func(ctx context.Context, _ string) ([]protocol.Diagnostic, error) {
+				&fakeProvider{id: "phpstan", analyze: func(ctx context.Context, _ diagnostics.File) ([]protocol.Diagnostic, error) {
 					if isSlow() {
 						return tc.slow(ctx)
 					}
@@ -669,7 +836,9 @@ func TestRunDiagnostics_TimeoutKeepsPreviousDiagnosticsAndWarnsOnce(t *testing.T
 
 func TestRunDiagnostics_SeveralProvidersTimingOutGiveOneMessage(t *testing.T) {
 	uri := fileURI(t.TempDir(), "a.php")
-	slow := func(ctx context.Context, _ string) ([]protocol.Diagnostic, error) { return blockUntilDone(ctx) }
+	slow := func(ctx context.Context, _ diagnostics.File) ([]protocol.Diagnostic, error) {
+		return blockUntilDone(ctx)
+	}
 	s, conn := newTestServer(t,
 		&fakeProvider{id: "phpstan", analyze: slow},
 		&fakeProvider{id: "php-cs-fixer", analyze: slow},
@@ -716,7 +885,7 @@ func TestRunDiagnostics_CancelledRunIsSilent(t *testing.T) {
 			uri := fileURI(t.TempDir(), "a.php")
 			var mu sync.Mutex
 			calls := 0
-			s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ string) ([]protocol.Diagnostic, error) {
+			s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ diagnostics.File) ([]protocol.Diagnostic, error) {
 				mu.Lock()
 				calls++
 				n := calls
@@ -757,7 +926,7 @@ func TestRunDiagnostics_CancelledRunIsSilent(t *testing.T) {
 }
 
 func TestCollectDiagnostics_SkipsIgnoredDirs(t *testing.T) {
-	s, _ := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, string) ([]protocol.Diagnostic, error) {
+	s, _ := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
 		t.Error("provider should not run for ignored paths")
 		return nil, nil
 	}})
@@ -772,7 +941,7 @@ func TestRunDiagnostics_BoundedConcurrency(t *testing.T) {
 	dir := t.TempDir()
 	var mu sync.Mutex
 	running, peak := 0, 0
-	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, string) ([]protocol.Diagnostic, error) {
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
 		mu.Lock()
 		running++
 		if running > peak {
@@ -827,7 +996,7 @@ func TestFormatting_NoProvidersRepliesEmpty(t *testing.T) {
 func TestFormatting_UsesCachedContentAndRepliesWithEdit(t *testing.T) {
 	uri := fileURI(t.TempDir(), "a.php")
 	s, _ := newTestServer(t)
-	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, _ string, content string) (string, error) {
+	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, _ diagnostics.File, content string) (string, error) {
 		return strings.ReplaceAll(content, "array()", "[]"), nil
 	}}}
 	s.setDocumentContent(uri, "<?php\n$a = array();\n")
@@ -850,7 +1019,7 @@ func TestFormatting_ReadsFromDiskWhenNotOpen(t *testing.T) {
 	var mu sync.Mutex
 	var seen string
 	s, _ := newTestServer(t)
-	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, _ string, content string) (string, error) {
+	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, _ diagnostics.File, content string) (string, error) {
 		mu.Lock()
 		seen = content
 		mu.Unlock()
@@ -870,7 +1039,7 @@ func TestFormatting_ReadsFromDiskWhenNotOpen(t *testing.T) {
 
 func TestFormatting_MissingFileRepliesError(t *testing.T) {
 	s, _ := newTestServer(t)
-	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, _ string, c string) (string, error) { return c, nil }}}
+	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, _ diagnostics.File, c string) (string, error) { return c, nil }}}
 
 	r := newReply()
 	call(t, s, protocol.MethodTextDocumentFormatting, formatParams(fileURI(t.TempDir(), "missing.php")), r)
@@ -884,7 +1053,7 @@ func TestFormatting_MissingFileRepliesError(t *testing.T) {
 func TestFormatting_ProviderErrorRepliesEmpty(t *testing.T) {
 	uri := fileURI(t.TempDir(), "a.php")
 	s, _ := newTestServer(t)
-	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(context.Context, string, string) (string, error) {
+	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(context.Context, diagnostics.File, string) (string, error) {
 		return "", errors.New("php-cs-fixer exploded")
 	}}}
 	s.setDocumentContent(uri, "<?php")
@@ -901,7 +1070,7 @@ func TestFormatting_ProviderErrorRepliesEmpty(t *testing.T) {
 func TestFormatting_ConcurrentRequestsEachGetOneReply(t *testing.T) {
 	uri := fileURI(t.TempDir(), "a.php")
 	s, _ := newTestServer(t)
-	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, _ string, content string) (string, error) {
+	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, _ diagnostics.File, content string) (string, error) {
 		time.Sleep(20 * time.Millisecond)
 		return content + "\n", nil
 	}}}
