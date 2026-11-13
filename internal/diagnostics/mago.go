@@ -278,7 +278,7 @@ func magoPositionToLSP(pos MagoPosition, content []byte, lineStarts []int) proto
 	if !utf8.Valid(prefix) {
 		return protocol.Position{Line: uint32(line), Character: uint32(len(prefix))}
 	}
-	return protocol.Position{Line: uint32(line), Character: utf16Length(string(prefix))}
+	return protocol.Position{Line: uint32(line), Character: utils.UTF16Length(string(prefix))}
 }
 
 // CanFormat returns true if formatting is enabled for this provider

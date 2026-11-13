@@ -287,6 +287,31 @@ func TestSnakeCaseToHumanReadable(t *testing.T) {
 	}
 }
 
+func TestUTF16Length(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  uint32
+	}{
+		{name: "empty", input: "", want: 0},
+		{name: "ascii", input: "$a = 1;", want: 7},
+		{name: "2-byte rune counts 1", input: "café", want: 4},
+		{name: "3-byte rune counts 1", input: "日本", want: 2},
+		{name: "4-byte rune is a surrogate pair", input: "a😀b", want: 4},
+		{name: "cr counts 1", input: "a\r", want: 2},
+		{name: "invalid byte counts as one replacement char", input: "a\xffb", want: 3},
+		{name: "truncated multibyte sequence counts per byte", input: "a\xe6\x97", want: 3},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := utils.UTF16Length(tt.input); got != tt.want {
+				t.Errorf("UTF16Length(%q) = %d; want %d", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCopyFile(t *testing.T) {
 	tests := []struct {
 		name    string

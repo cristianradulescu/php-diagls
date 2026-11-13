@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf16"
 
 	"github.com/cristianradulescu/php-diagls/internal/config"
 	"github.com/cristianradulescu/php-diagls/internal/container"
@@ -383,7 +382,7 @@ func (dp *PhpCsFixer) parseDiffForDiagnostics(diff string) []protocol.Range {
 			originalCode := line[1:]
 			linesRange = append(linesRange, protocol.Range{
 				Start: protocol.Position{Line: uint32(originalLineNum), Character: firstNonSpaceColumn(originalCode)},
-				End:   protocol.Position{Line: uint32(originalLineNum), Character: utf16Length(originalCode)},
+				End:   protocol.Position{Line: uint32(originalLineNum), Character: utils.UTF16Length(originalCode)},
 			})
 			lineChange = true
 			originalLineNum++
@@ -412,13 +411,7 @@ func (dp *PhpCsFixer) parseDiffForDiagnostics(diff string) []protocol.Range {
 // rather than at the indentation.
 func firstNonSpaceColumn(line string) uint32 {
 	trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
-	return utf16Length(line[:len(line)-len(trimmed)])
-}
-
-// utf16Length returns the length of s in UTF-16 code units, which is what LSP
-// positions count by default.
-func utf16Length(s string) uint32 {
-	return uint32(len(utf16.Encode([]rune(s))))
+	return utils.UTF16Length(line[:len(line)-len(trimmed)])
 }
 
 func (dp *PhpCsFixer) explainRule(ctx context.Context, rule string) string {

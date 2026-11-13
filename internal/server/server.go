@@ -652,7 +652,9 @@ func (s *Server) formatDocument(ctx context.Context, reply jsonrpc2.Replier, par
 }
 
 // fullDocumentEdit returns a single TextEdit replacing all of content with
-// formatted, or no edits when the two are identical.
+// formatted, or no edits when the two are identical. The end position is
+// counted in UTF-16 code units, the LSP default (no positionEncoding is
+// negotiated).
 func fullDocumentEdit(content, formatted string) []protocol.TextEdit {
 	if formatted == content {
 		return []protocol.TextEdit{}
@@ -660,7 +662,7 @@ func fullDocumentEdit(content, formatted string) []protocol.TextEdit {
 
 	lines := strings.Split(content, "\n")
 	endLine := uint32(len(lines) - 1)
-	endCharacter := uint32(len(lines[len(lines)-1]))
+	endCharacter := utils.UTF16Length(lines[len(lines)-1])
 
 	return []protocol.TextEdit{
 		{

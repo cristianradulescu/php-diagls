@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 
 	"go.lsp.dev/protocol"
 )
@@ -178,6 +179,14 @@ func SnakeCaseToHumanReadable(stringToConvert string) string {
 
 	return strings.Join(parts, " ")
 
+}
+
+// UTF16Length returns the length of s in UTF-16 code units, which is what LSP
+// positions count by default. Runes outside the Basic Multilingual Plane count
+// as 2 (a surrogate pair). Each byte of invalid UTF-8 is decoded as U+FFFD and
+// counts as 1, so the function is defined for any input.
+func UTF16Length(s string) uint32 {
+	return uint32(len(utf16.Encode([]rune(s))))
 }
 
 // CopyFile copies a file from src to dst
