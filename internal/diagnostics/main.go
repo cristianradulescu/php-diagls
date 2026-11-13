@@ -42,6 +42,25 @@ func (e FormatTimeoutError) Error() string {
 
 func (e FormatTimeoutError) Unwrap() error { return context.DeadlineExceeded }
 
+// defaultFormatTimeout bounds a Format run when format.timeoutSeconds is not
+// set (or not positive) and the caller's context has no deadline.
+const defaultFormatTimeout = 30 * time.Second
+
+// withFormatTimeout bounds ctx by the configured format timeout unless the
+// caller already set a deadline. It returns the timeout it applied (0 if
+// none, as formatInterruptedError expects); cancel is always safe to defer.
+func withFormatTimeout(ctx context.Context, cfg config.FormatConfig) (context.Context, context.CancelFunc, time.Duration) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}, 0
+	}
+	timeout := defaultFormatTimeout
+	if cfg.TimeoutSeconds > 0 {
+		timeout = time.Duration(cfg.TimeoutSeconds) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	return ctx, cancel, timeout
+}
+
 // formatInterruptedError returns the error for a Format run whose context
 // ended with ctxErr. timeout is the deadline Format added itself, or 0 when
 // the caller's context already carried one.

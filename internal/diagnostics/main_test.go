@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/cristianradulescu/php-diagls/internal/config"
 )
 
 func TestFormatInterruptedError(t *testing.T) {
@@ -60,6 +62,89 @@ func TestFormatInterruptedError(t *testing.T) {
 			var timeoutErr FormatTimeoutError
 			if got := errors.As(err, &timeoutErr); got != tt.wantTimeout {
 				t.Errorf("is FormatTimeoutError = %v, want %v", got, tt.wantTimeout)
+			}
+		})
+	}
+}
+
+func TestWithFormatTimeout(t *testing.T) {
+	const tolerance = 2 * time.Second
+
+	tests := []struct {
+		name           string
+		cfg            config.FormatConfig
+		callerDeadline time.Duration // 0: caller's context has no deadline
+		wantTimeout    time.Duration
+	}{
+		{
+			name:        "no deadline, unset timeout uses the default",
+			wantTimeout: 30 * time.Second,
+		},
+		{
+			name:        "no deadline, configured timeout",
+			cfg:         config.FormatConfig{TimeoutSeconds: 5},
+			wantTimeout: 5 * time.Second,
+		},
+		{
+			name:        "no deadline, negative timeout uses the default",
+			cfg:         config.FormatConfig{TimeoutSeconds: -1},
+			wantTimeout: 30 * time.Second,
+		},
+		{
+			name:           "caller deadline is kept",
+			cfg:            config.FormatConfig{TimeoutSeconds: 5},
+			callerDeadline: time.Hour,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.Context()
+			if tt.callerDeadline > 0 {
+				var parentCancel context.CancelFunc
+				parent, parentCancel = context.WithTimeout(parent, tt.callerDeadline)
+				defer parentCancel()
+			}
+
+			start := time.Now()
+			ctx, cancel, timeout := withFormatTimeout(parent, tt.cfg)
+			if timeout != tt.wantTimeout {
+				t.Errorf("timeout = %v, want %v", timeout, tt.wantTimeout)
+			}
+
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("context has no deadline")
+			}
+
+			if tt.callerDeadline > 0 {
+				if ctx != parent {
+					t.Error("caller's context was replaced")
+				}
+				parentDeadline, _ := parent.Deadline()
+				if !deadline.Equal(parentDeadline) {
+					t.Errorf("deadline = %v, want caller's %v", deadline, parentDeadline)
+				}
+				cancel()
+				if err := parent.Err(); err != nil {
+					t.Errorf("cancel ended the caller's context: %v", err)
+				}
+				return
+			}
+
+			want := start.Add(tt.wantTimeout)
+			if diff := deadline.Sub(want); diff < -tolerance || diff > tolerance {
+				t.Errorf("deadline = %v, want about %v", deadline, want)
+			}
+			if err := ctx.Err(); err != nil {
+				t.Fatalf("context ended early: %v", err)
+			}
+			cancel()
+			if err := ctx.Err(); !errors.Is(err, context.Canceled) {
+				t.Errorf("after cancel, ctx.Err() = %v, want context.Canceled", err)
+			}
+			if err := parent.Err(); err != nil {
+				t.Errorf("cancel ended the caller's context: %v", err)
 			}
 		})
 	}

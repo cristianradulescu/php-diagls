@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"github.com/cristianradulescu/php-diagls/internal/config"
@@ -301,16 +300,8 @@ func (dp *Mago) Format(ctx context.Context, file File, content string) (string, 
 		return content, nil
 	}
 
-	var timeout time.Duration
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		timeout = 30 * time.Second
-		if dp.config.Format.TimeoutSeconds > 0 {
-			timeout = time.Duration(dp.config.Format.TimeoutSeconds) * time.Second
-		}
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
+	ctx, cancel, timeout := withFormatTimeout(ctx, dp.config.Format)
+	defer cancel()
 
 	cmd := fmt.Sprintf("%s%s format --stdin-input --stdin-filepath=%s", utils.ShellQuote(dp.config.Path), dp.configArg(), utils.ShellQuote(file.RelativePath))
 	result := container.RunCommandInContainer(ctx, dp.config.Container, cmd, content)
