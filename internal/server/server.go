@@ -77,9 +77,13 @@ type Server struct {
 	docMu     sync.RWMutex
 	documents map[protocol.DocumentURI]string
 
-	// Debounce for diagnostics (per-file) with last-wins strategy
+	// Debounce for diagnostics (per-file) with last-wins strategy.
+	// diagGen holds each URI's latest generation, drawn from the server-wide
+	// counter diagGenSeq so a generation is never reused within a session,
+	// even after a URI's entry is dropped on close (see nextGeneration).
 	diagMu     sync.Mutex
 	diagTimers map[protocol.DocumentURI]*time.Timer
+	diagGenSeq uint64
 	diagGen    map[protocol.DocumentURI]uint64
 	diagCancel map[protocol.DocumentURI]context.CancelFunc
 
@@ -331,8 +335,9 @@ func (s *Server) handleDidClose(ctx context.Context, _ jsonrpc2.Replier, req jso
 // cancels one already in flight, and drops uri's debounce/generation state
 // entirely so it doesn't linger in these maps for the rest of the session
 // (e.g. on close). An in-flight analysis discards its result instead of
-// overwriting diagnostics published after it, since its captured generation
-// can no longer match a deleted map entry.
+// overwriting diagnostics published after it: a URI with no entry has no
+// current generation, and since generations come from a server-wide counter,
+// one scheduled after a reopen is always newer than the in-flight run's.
 func (s *Server) cancelScheduledDiagnostics(uri protocol.DocumentURI) {
 	s.diagMu.Lock()
 	defer s.diagMu.Unlock()
@@ -350,25 +355,30 @@ func (s *Server) cancelScheduledDiagnostics(uri protocol.DocumentURI) {
 	delete(s.diagGen, uri)
 }
 
-// beginDiagnosticsRun cancels any diagnostics analysis already in flight for
-// uri (a superseded generation) and returns a context bounded by
+// beginDiagnosticsRun starts the run for generation gen of uri, unless gen is
+// no longer current, in which case it returns ok == false and changes
+// nothing. Otherwise it cancels any diagnostics analysis already in flight
+// for uri (a superseded generation) and returns a context bounded by
 // s.diagnosticsTimeout for the new run, so a wedged docker exec can't outlive
-// the analysis it belongs to.
-func (s *Server) beginDiagnosticsRun(uri protocol.DocumentURI) (context.Context, context.CancelFunc) {
+// the analysis it belongs to. The generation check and the diagCancel update
+// happen under one lock, so a superseded run can never cancel or replace the
+// entry of a newer one.
+func (s *Server) beginDiagnosticsRun(uri protocol.DocumentURI, gen uint64) (ctx context.Context, cancel context.CancelFunc, ok bool) {
 	s.diagMu.Lock()
 	defer s.diagMu.Unlock()
 
-	if cancel, exists := s.diagCancel[uri]; exists {
-		cancel()
+	if !s.isCurrentGenerationLocked(uri, gen) {
+		return nil, nil, false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), s.diagnosticsTimeout)
-	if s.diagCancel == nil {
-		s.diagCancel = make(map[protocol.DocumentURI]context.CancelFunc)
+	if previous, exists := s.diagCancel[uri]; exists {
+		previous()
 	}
+
+	ctx, cancel = context.WithTimeout(context.Background(), s.diagnosticsTimeout)
 	s.diagCancel[uri] = cancel
 
-	return ctx, cancel
+	return ctx, cancel, true
 }
 
 func (s *Server) handleShutdown(ctx context.Context, reply jsonrpc2.Replier, _ jsonrpc2.Request) error {
@@ -437,11 +447,7 @@ func (s *Server) scheduleDiagnostics(uri protocol.DocumentURI) {
 		timer.Stop()
 	}
 
-	if s.diagGen == nil {
-		s.diagGen = make(map[protocol.DocumentURI]uint64)
-	}
-	s.diagGen[uri]++
-	gen := s.diagGen[uri]
+	gen := s.nextGenerationLocked(uri)
 
 	s.diagTimers[uri] = time.AfterFunc(diagnosticsDebounceInterval, func() {
 		s.diagMu.Lock()
@@ -469,13 +475,13 @@ func (s *Server) runDiagnostics(uri protocol.DocumentURI, gen uint64) {
 	s.analysisSem <- struct{}{}
 	defer func() { <-s.analysisSem }()
 
-	// A newer request may have arrived while we waited for a slot; don't
-	// spend docker time on a result that would be discarded anyway.
-	if !s.isCurrentGeneration(uri, gen) {
+	// A newer request may have arrived (or the document closed) while we
+	// waited for a slot; don't spend docker time on a result that would be
+	// discarded anyway.
+	ctx, cancel, ok := s.beginDiagnosticsRun(uri, gen)
+	if !ok {
 		return
 	}
-
-	ctx, cancel := s.beginDiagnosticsRun(uri)
 	defer cancel()
 
 	filePath := utils.URIToPath(uri)
@@ -496,7 +502,26 @@ func (s *Server) runDiagnostics(uri protocol.DocumentURI, gen uint64) {
 func (s *Server) isCurrentGeneration(uri protocol.DocumentURI, gen uint64) bool {
 	s.diagMu.Lock()
 	defer s.diagMu.Unlock()
-	return s.diagGen[uri] == gen
+	return s.isCurrentGenerationLocked(uri, gen)
+}
+
+// isCurrentGenerationLocked reports whether gen is uri's latest scheduled
+// generation. A URI without an entry (never scheduled, or closed since) has
+// no current generation. The caller must hold diagMu.
+func (s *Server) isCurrentGenerationLocked(uri protocol.DocumentURI, gen uint64) bool {
+	current, exists := s.diagGen[uri]
+	return exists && current == gen
+}
+
+// nextGenerationLocked makes a fresh generation uri's current one and returns
+// it. Generations come from the server-wide diagGenSeq rather than a per-URI
+// count, so dropping uri's entry on close and scheduling it again on reopen
+// can't hand out a generation an older, still in-flight run captured. The
+// caller must hold diagMu.
+func (s *Server) nextGenerationLocked(uri protocol.DocumentURI) uint64 {
+	s.diagGenSeq++
+	s.diagGen[uri] = s.diagGenSeq
+	return s.diagGenSeq
 }
 
 func (s *Server) scheduleDiagnosticsPriority(uri protocol.DocumentURI) {
@@ -507,11 +532,7 @@ func (s *Server) scheduleDiagnosticsPriority(uri protocol.DocumentURI) {
 		delete(s.diagTimers, uri)
 	}
 
-	if s.diagGen == nil {
-		s.diagGen = make(map[protocol.DocumentURI]uint64)
-	}
-	s.diagGen[uri]++
-	gen := s.diagGen[uri]
+	gen := s.nextGenerationLocked(uri)
 	s.diagMu.Unlock()
 
 	go s.runDiagnostics(uri, gen)

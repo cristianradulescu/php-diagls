@@ -461,6 +461,115 @@ func TestDidClose_ClearsStateAndDiagnostics(t *testing.T) {
 	}
 }
 
+// A run cancelled by didClose may only return after the document has been
+// reopened; it must not publish its (empty or partial) result for the new
+// document, even though close dropped the URI's generation entry.
+func TestDidClose_ReopenedDocumentIgnoresRunFromBeforeClose(t *testing.T) {
+	uri := fileURI(t.TempDir(), "a.php")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	var mu sync.Mutex
+	calls := 0
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			// A docker exec still in flight: it ignores the cancellation
+			// until after the reopen, then returns a partial result.
+			close(started)
+			<-release
+			return []protocol.Diagnostic{diag(0, "stale")}, nil
+		}
+		return []protocol.Diagnostic{diag(0, "fresh")}, nil
+	}})
+	// One analysis slot: the reopened document's run can only start once the
+	// first run has returned (published or discarded), which orders the two
+	// without sleeping.
+	s.analysisSem = make(chan struct{}, 1)
+
+	open := protocol.DidOpenTextDocumentParams{TextDocument: protocol.TextDocumentItem{URI: uri, Text: "<?php\n"}}
+	notify(t, s, protocol.MethodTextDocumentDidOpen, open)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first run did not start")
+	}
+	notify(t, s, protocol.MethodTextDocumentDidClose, protocol.DidCloseTextDocumentParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+	})
+	notify(t, s, protocol.MethodTextDocumentDidOpen, open)
+	close(release)
+
+	conn.waitFor(t, 3*time.Second, func() bool {
+		pubs := conn.published(uri)
+		return len(pubs) > 0 && len(pubs[len(pubs)-1].Diagnostics) > 0 && pubs[len(pubs)-1].Diagnostics[0].Message == "fresh"
+	})
+
+	pubs := conn.published(uri)
+	var got []string
+	for _, p := range pubs {
+		msg := ""
+		if len(p.Diagnostics) > 0 {
+			msg = p.Diagnostics[0].Message
+		}
+		got = append(got, msg)
+	}
+	// The empty publish from didClose, then only the reopened document's run.
+	if len(got) != 2 || got[0] != "" || got[1] != "fresh" {
+		t.Errorf("publishes = %q, want [\"\" \"fresh\"]", got)
+	}
+}
+
+func TestGenerationsKeepIncreasingAcrossCloseAndReopen(t *testing.T) {
+	uri := fileURI(t.TempDir(), "a.php")
+	s, _ := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
+		return nil, nil
+	}})
+	open := protocol.DidOpenTextDocumentParams{TextDocument: protocol.TextDocumentItem{URI: uri, Text: "<?php\n"}}
+	closeDoc := protocol.DidCloseTextDocumentParams{TextDocument: protocol.TextDocumentIdentifier{URI: uri}}
+	currentGen := func() uint64 {
+		s.diagMu.Lock()
+		defer s.diagMu.Unlock()
+		gen, ok := s.diagGen[uri]
+		if !ok {
+			t.Fatal("expected a current generation after didOpen")
+		}
+		return gen
+	}
+
+	var gens []uint64
+	for i := 0; i < 3; i++ {
+		notify(t, s, protocol.MethodTextDocumentDidOpen, open)
+		gens = append(gens, currentGen())
+		notify(t, s, protocol.MethodTextDocumentDidClose, closeDoc)
+		if s.isCurrentGeneration(uri, gens[i]) {
+			t.Errorf("generation %d still current after close", gens[i])
+		}
+	}
+
+	for i := 1; i < len(gens); i++ {
+		if gens[i] <= gens[i-1] {
+			t.Fatalf("generations must keep increasing across close/reopen, got %v", gens)
+		}
+	}
+	notify(t, s, protocol.MethodTextDocumentDidOpen, open)
+	defer notify(t, s, protocol.MethodTextDocumentDidClose, closeDoc)
+	for _, old := range gens {
+		if s.isCurrentGeneration(uri, old) {
+			t.Errorf("generation %d from before a close is current again after reopening (gens %v)", old, gens)
+		}
+	}
+}
+
 func TestDidChange_UpdatesCacheWithoutAnalysis(t *testing.T) {
 	uri := fileURI(t.TempDir(), "a.php")
 	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
