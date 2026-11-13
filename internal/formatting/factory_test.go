@@ -2,6 +2,7 @@ package formatting_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/cristianradulescu/php-diagls/internal/config"
@@ -515,5 +516,81 @@ func TestNewFormattingProvider_Mago(t *testing.T) {
 	disabled.Format.Enabled = false
 	if _, err := formatting.NewFormattingProvider(diagnostics.MagoProviderId, disabled); err == nil || !contains(err.Error(), "formatting is not enabled") {
 		t.Errorf("Expected 'formatting is not enabled' error, got %v", err)
+	}
+}
+
+func formattingConfig(enabled, formatEnabled bool) config.DiagnosticsProvider {
+	return config.DiagnosticsProvider{
+		Enabled:   enabled,
+		Container: "test-container-that-does-not-exist",
+		Path:      "/usr/local/bin/tool",
+		Format:    config.FormatConfig{Enabled: formatEnabled},
+	}
+}
+
+func TestLoadFormattingProviders_PreferenceOrder(t *testing.T) {
+	tests := []struct {
+		name    string
+		configs map[string]config.DiagnosticsProvider
+		wantIds []string
+	}{
+		{
+			name: "both formatters enabled: php-cs-fixer first",
+			configs: map[string]config.DiagnosticsProvider{
+				diagnostics.MagoProviderId:       formattingConfig(true, true),
+				diagnostics.PhpCsFixerProviderId: formattingConfig(true, true),
+				"phpstan":                        formattingConfig(true, true), // cannot format
+				"phplint":                        formattingConfig(true, false),
+			},
+			wantIds: []string{diagnostics.PhpCsFixerProviderId, diagnostics.MagoProviderId},
+		},
+		{
+			name: "only mago formats",
+			configs: map[string]config.DiagnosticsProvider{
+				diagnostics.MagoProviderId:       formattingConfig(true, true),
+				diagnostics.PhpCsFixerProviderId: formattingConfig(true, false),
+			},
+			wantIds: []string{diagnostics.MagoProviderId},
+		},
+		{
+			name: "disabled provider with formatting enabled is not used",
+			configs: map[string]config.DiagnosticsProvider{
+				diagnostics.MagoProviderId:       formattingConfig(false, true),
+				diagnostics.PhpCsFixerProviderId: formattingConfig(true, true),
+			},
+			wantIds: []string{diagnostics.PhpCsFixerProviderId},
+		},
+		{
+			name: "none formats",
+			configs: map[string]config.DiagnosticsProvider{
+				diagnostics.MagoProviderId:       formattingConfig(true, false),
+				diagnostics.PhpCsFixerProviderId: formattingConfig(false, true),
+			},
+			wantIds: []string{},
+		},
+		{
+			name:    "no providers",
+			configs: nil,
+			wantIds: []string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Repeat so a dependency on map iteration order would show up.
+			for i := 0; i < 50; i++ {
+				providers := formatting.LoadFormattingProviders(tt.configs)
+				if providers == nil {
+					t.Fatal("LoadFormattingProviders returned nil, want a non-nil slice")
+				}
+				gotIds := make([]string, len(providers))
+				for j, p := range providers {
+					gotIds[j] = p.Id()
+				}
+				if strings.Join(gotIds, ",") != strings.Join(tt.wantIds, ",") {
+					t.Fatalf("load %d: got providers %v, want %v", i, gotIds, tt.wantIds)
+				}
+			}
+		})
 	}
 }

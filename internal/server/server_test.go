@@ -1090,6 +1090,109 @@ func TestFormatting_ConcurrentRequestsEachGetOneReply(t *testing.T) {
 	}
 }
 
+func formatterConfig(enabled, formatEnabled bool) config.DiagnosticsProvider {
+	return config.DiagnosticsProvider{
+		Enabled:   enabled,
+		Container: "test-container-that-does-not-exist",
+		Path:      "/usr/local/bin/tool",
+		Format:    config.FormatConfig{Enabled: formatEnabled},
+	}
+}
+
+func TestLoadFormattingProviders_SelectionAndConflictWarning(t *testing.T) {
+	tests := []struct {
+		name         string
+		providers    map[string]config.DiagnosticsProvider
+		wantIds      []string
+		wantWarnings []string
+	}{
+		{
+			name: "both enabled: php-cs-fixer is used and the conflict is reported",
+			providers: map[string]config.DiagnosticsProvider{
+				diagnostics.MagoProviderId:       formatterConfig(true, true),
+				diagnostics.PhpCsFixerProviderId: formatterConfig(true, true),
+			},
+			wantIds: []string{diagnostics.PhpCsFixerProviderId, diagnostics.MagoProviderId},
+			wantWarnings: []string{
+				"Formatting is enabled for several providers; formatting with phpcsfixer and ignoring mago. Set format.enabled on only one provider to silence this.",
+			},
+		},
+		{
+			name: "only mago enabled: mago is used, no warning",
+			providers: map[string]config.DiagnosticsProvider{
+				diagnostics.MagoProviderId:       formatterConfig(true, true),
+				diagnostics.PhpCsFixerProviderId: formatterConfig(true, false),
+			},
+			wantIds: []string{diagnostics.MagoProviderId},
+		},
+		{
+			name: "disabled provider with formatting enabled is ignored, no warning",
+			providers: map[string]config.DiagnosticsProvider{
+				diagnostics.MagoProviderId:       formatterConfig(false, true),
+				diagnostics.PhpCsFixerProviderId: formatterConfig(true, true),
+			},
+			wantIds: []string{diagnostics.PhpCsFixerProviderId},
+		},
+		{
+			name: "none enabled: empty, no warning",
+			providers: map[string]config.DiagnosticsProvider{
+				diagnostics.PhpCsFixerProviderId: formatterConfig(true, false),
+			},
+			wantIds: []string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Fresh servers, many times over, so a dependency on map
+			// iteration order would show up as a different choice.
+			for i := 0; i < 50; i++ {
+				conn := newFakeConn()
+				s := New(conn)
+				s.serverConfig.DiagnosticsProviders = tt.providers
+
+				// Concurrent first loads, as from parallel format requests.
+				var wg sync.WaitGroup
+				for g := 0; g < 8; g++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						_ = s.loadFormattingProviders()
+					}()
+				}
+				wg.Wait()
+
+				providers := s.loadFormattingProviders()
+				if providers == nil {
+					t.Fatal("loadFormattingProviders returned nil, want a non-nil slice")
+				}
+				gotIds := make([]string, len(providers))
+				for j, p := range providers {
+					gotIds[j] = p.Id()
+				}
+				if strings.Join(gotIds, ",") != strings.Join(tt.wantIds, ",") {
+					t.Fatalf("run %d: got providers %v, want %v", i, gotIds, tt.wantIds)
+				}
+
+				// Loaded once: a config change afterwards is not picked up
+				// and does not re-run the load (or its warning).
+				s.serverConfig.DiagnosticsProviders = map[string]config.DiagnosticsProvider{
+					diagnostics.MagoProviderId:       formatterConfig(true, true),
+					diagnostics.PhpCsFixerProviderId: formatterConfig(true, true),
+				}
+				again := s.loadFormattingProviders()
+				if len(again) != len(providers) || (len(again) > 0 && again[0] != providers[0]) {
+					t.Fatalf("run %d: providers were reloaded: got %d, want the cached %d", i, len(again), len(providers))
+				}
+
+				if got := conn.messages(); strings.Join(got, "\n") != strings.Join(tt.wantWarnings, "\n") {
+					t.Fatalf("run %d: got window messages %q, want %q", i, got, tt.wantWarnings)
+				}
+			}
+		})
+	}
+}
+
 // ---- misc handlers ----------------------------------------------------------------
 
 func TestExecuteCommand(t *testing.T) {

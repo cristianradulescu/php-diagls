@@ -22,8 +22,11 @@ phplint) that are installed inside a user-specified Docker container. See
 implementing the `DiagnosticsProvider` interface in `main.go`) →
 `internal/container` (the only place that actually calls `docker exec`).
 `internal/config` loads `.php-diagls.json`. `internal/formatting` wraps
-whichever diagnostics provider has `Format.Enabled` (phpcsfixer or mago)
-behind a separate `FormattingProvider` interface.
+the enabled diagnostics providers that have `Format.Enabled` (phpcsfixer or
+mago) behind a separate `FormattingProvider` interface. Only one formats:
+`LoadFormattingProviders` orders them by a fixed preference (`phpcsfixer`
+before `mago`, see `preferenceOrder` in `factory.go`), the server uses the
+first, and warns once at load time if others were ignored.
 
 Adding a new diagnostics provider: implement `Id/Name/Analyze` (`Analyze`
 gets a `diagnostics.File` with the absolute host path and the path relative

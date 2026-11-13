@@ -84,7 +84,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Enable document formatting using this provider",
+          "description": "Enable document formatting using this provider. Only one provider formats: if both phpcsfixer and mago enable it, phpcsfixer is used and mago is ignored (with a warning at startup).",
           "default": false
         },
         "timeoutSeconds": {

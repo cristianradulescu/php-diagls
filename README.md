@@ -77,7 +77,7 @@ The `mago` provider runs [Mago](https://github.com/carthage-software/mago) insid
 
 - `configFile` is passed as Mago's `--config`; without it, Mago uses `mago.toml` from the project root (the container's working directory).
 - `mago analyze` is given only the current file, so it can only resolve classes and functions from other files when your `mago.toml` lists them under `[source] paths` (e.g. `paths = ["src", "tests"]`, plus `includes = ["vendor"]` for dependencies). Without that, expect false `non-existent-class` errors.
-- With `format.enabled`, formatting pipes the buffer through `mago format --stdin-input`. The server uses a single formatter and which one it picks is unspecified when several have formatting enabled, so enable it on only one of `phpcsfixer` and `mago`.
+- With `format.enabled`, formatting pipes the buffer through `mago format --stdin-input`. The server formats with a single provider, and `phpcsfixer` takes precedence when both have formatting enabled (see [Choosing a Formatter](#choosing-a-formatter)).
 
 The Docker image in `docker/Dockerfile` ships `/usr/local/bin/mago` (see [Docker Image](#docker-image)).
 
@@ -139,6 +139,15 @@ Add the `format` configuration to your php-cs-fixer provider:
   }
 }
 ```
+
+### Choosing a Formatter
+
+Formatting always uses a single provider. If more than one enabled provider has `format.enabled: true`, the first in this fixed order is used and the rest are ignored:
+
+1. `phpcsfixer`
+2. `mago`
+
+The order does not depend on how the providers are listed in `.php-diagls.json`. When it applies, the server shows a warning once, at startup, naming the formatter in use and the ones being ignored; set `format.enabled` on only one provider to avoid it. Providers with `"enabled": false` are never used for formatting, whatever their `format.enabled`.
 
 ## Usage
 

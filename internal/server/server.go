@@ -67,7 +67,11 @@ type Server struct {
 	shutdownReceived atomic.Bool
 
 	diagnosticsProviders []diagnostics.DiagnosticsProvider
-	formattingProviders  []formatting.FormattingProvider
+
+	// formattingProviders is loaded once (guarded by formattingOnce), in
+	// formatting preference order; only its first element is used.
+	formattingOnce      sync.Once
+	formattingProviders []formatting.FormattingProvider
 
 	// In-memory document cache for synchronized content
 	docMu     sync.RWMutex
@@ -547,6 +551,8 @@ func (s *Server) formatDocument(ctx context.Context, reply jsonrpc2.Replier, par
 			return
 		}
 
+		// The list is in preference order; the others were reported as
+		// ignored when it was loaded.
 		provider := formattingProviders[0]
 		formattedContent, err := provider.Format(ctx, file, content)
 		if err != nil {
@@ -776,14 +782,34 @@ func (s *Server) clearTimeoutReported(provider string) {
 	delete(s.timeoutReported, provider)
 }
 
+// loadFormattingProviders loads the formatting providers once and returns
+// them, most preferred first (see formatting.LoadFormattingProviders). When
+// several providers have formatting enabled, the user is told once which one
+// formats and which are ignored. Safe for concurrent use.
 func (s *Server) loadFormattingProviders() []formatting.FormattingProvider {
-	// Return cached providers if already initialized
-	if s.formattingProviders != nil {
-		return s.formattingProviders
-	}
+	s.formattingOnce.Do(func() {
+		// Already set (e.g. installed by tests): keep it.
+		if s.formattingProviders != nil {
+			return
+		}
 
-	// Initialize and cache
-	s.formattingProviders = formatting.LoadFormattingProviders(s.serverConfig.DiagnosticsProviders)
+		providers := formatting.LoadFormattingProviders(s.serverConfig.DiagnosticsProviders)
+		s.formattingProviders = providers
+
+		if len(providers) > 1 {
+			ignored := make([]string, 0, len(providers)-1)
+			for _, p := range providers[1:] {
+				ignored = append(ignored, p.Id())
+			}
+			message := fmt.Sprintf(
+				"Formatting is enabled for several providers; formatting with %s and ignoring %s. Set format.enabled on only one provider to silence this.",
+				providers[0].Id(), strings.Join(ignored, ", "),
+			)
+			log.Printf("%s%s %s", logging.LogTagLSP, logging.LogTagServer, message)
+			s.showWindowMessage(context.Background(), protocol.MessageTypeWarning, message)
+		}
+	})
+
 	return s.formattingProviders
 }
 
