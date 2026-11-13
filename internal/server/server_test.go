@@ -616,6 +616,145 @@ func TestDidChangeWatchedFiles(t *testing.T) {
 	}
 }
 
+// diagState returns uri's diagnostics bookkeeping entries.
+func diagState(s *Server, uri protocol.DocumentURI) (gen uint64, hasGen bool, run diagnosticsRun, hasRun bool) {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	gen, hasGen = s.diagGen[uri]
+	run, hasRun = s.diagCancel[uri]
+	return gen, hasGen, run, hasRun
+}
+
+// waitForDiagStateReleased waits until no diagnostics bookkeeping is left for
+// any URI. A run releases its entries after publishing, so this polls.
+func waitForDiagStateReleased(t *testing.T, s *Server, conn *fakeConn) {
+	t.Helper()
+	conn.waitFor(t, 3*time.Second, func() bool {
+		s.diagMu.Lock()
+		defer s.diagMu.Unlock()
+		return len(s.diagTimers) == 0 && len(s.diagGen) == 0 && len(s.diagCancel) == 0
+	})
+}
+
+// Files analysed only because of watched-file events are never opened or
+// closed, so their finished run must release its own bookkeeping, whether it
+// published or timed out.
+func TestWatchedFileRun_ReleasesBookkeeping(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		analyze func(ctx context.Context, file diagnostics.File) ([]protocol.Diagnostic, error)
+		done    func(conn *fakeConn, uri protocol.DocumentURI) bool
+	}{
+		{
+			name: "published",
+			analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
+				return []protocol.Diagnostic{diag(0, "x")}, nil
+			},
+			done: func(conn *fakeConn, uri protocol.DocumentURI) bool { return len(conn.published(uri)) == 1 },
+		},
+		{
+			name: "timed out",
+			analyze: func(ctx context.Context, _ diagnostics.File) ([]protocol.Diagnostic, error) {
+				return blockUntilDone(ctx)
+			},
+			done: func(conn *fakeConn, _ protocol.DocumentURI) bool { return len(conn.messages()) == 1 },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uri := fileURI(t.TempDir(), "w.php")
+			s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: tc.analyze})
+			s.diagnosticsTimeout = 50 * time.Millisecond
+
+			notify(t, s, protocol.MethodWorkspaceDidChangeWatchedFiles, protocol.DidChangeWatchedFilesParams{
+				Changes: []*protocol.FileEvent{{URI: uri, Type: protocol.FileChangeTypeChanged}},
+			})
+
+			conn.waitFor(t, 3*time.Second, func() bool { return tc.done(conn, uri) })
+			waitForDiagStateReleased(t, s, conn)
+		})
+	}
+}
+
+// A superseded run that finishes while its successor is still running must
+// only release its own entries, not the newer run's (or cancel it).
+func TestFinishedSupersededRunKeepsNewerRunsEntries(t *testing.T) {
+	uri := fileURI(t.TempDir(), "a.php")
+	started1, release1 := make(chan struct{}), make(chan struct{})
+	started2, release2 := make(chan context.Context, 1), make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(ctx context.Context, _ diagnostics.File) ([]protocol.Diagnostic, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			// A docker exec that ignores its cancellation until released.
+			close(started1)
+			<-release1
+			return []protocol.Diagnostic{diag(0, "stale")}, nil
+		}
+		started2 <- ctx
+		<-release2
+		return []protocol.Diagnostic{diag(0, "fresh")}, nil
+	}})
+
+	s.scheduleDiagnosticsPriority(uri)
+	<-started1
+	s.scheduleDiagnosticsPriority(uri)
+	var ctx2 context.Context
+	select {
+	case ctx2 = <-started2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("second run did not start")
+	}
+	gen2, _, _, _ := diagState(s, uri)
+
+	close(release1)
+	// Run 1 releases its analysis slot only after its cleanup, so once only
+	// run 2 holds one, run 1 has finished entirely.
+	conn.waitFor(t, 3*time.Second, func() bool { return len(s.analysisSem) == 1 })
+
+	gen, hasGen, run, hasRun := diagState(s, uri)
+	if !hasGen || gen != gen2 {
+		t.Errorf("diagGen after run 1 finished = %d (present %v), want run 2's generation %d", gen, hasGen, gen2)
+	}
+	if !hasRun || run.gen != gen2 {
+		t.Errorf("diagCancel after run 1 finished = gen %d (present %v), want run 2's entry (gen %d)", run.gen, hasRun, gen2)
+	}
+	if err := ctx2.Err(); err != nil {
+		t.Errorf("run 1 finishing must not cancel run 2, got %v", err)
+	}
+
+	close(release2)
+	conn.waitFor(t, 3*time.Second, func() bool { return len(conn.published(uri)) == 1 })
+	waitForDiagStateReleased(t, s, conn)
+	if pubs := conn.published(uri); pubs[0].Diagnostics[0].Message != "fresh" {
+		t.Errorf("expected only the fresh result, got %+v", pubs)
+	}
+}
+
+// A burst of watched-file events (e.g. a branch switch) leaves no per-URI
+// bookkeeping behind once every file has been analysed.
+func TestWatchedFiles_ManyFilesLeaveNoBookkeeping(t *testing.T) {
+	dir := t.TempDir()
+	s, conn := newTestServer(t, &fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
+		return nil, nil
+	}})
+
+	const files = 3 * maxConcurrentAnalyses
+	var changes []*protocol.FileEvent
+	for i := 0; i < files; i++ {
+		changes = append(changes, &protocol.FileEvent{URI: fileURI(dir, fmt.Sprintf("f%d.php", i)), Type: protocol.FileChangeTypeCreated})
+	}
+	notify(t, s, protocol.MethodWorkspaceDidChangeWatchedFiles, protocol.DidChangeWatchedFilesParams{Changes: changes})
+
+	conn.waitFor(t, 5*time.Second, func() bool {
+		return len(conn.notifications(protocol.MethodTextDocumentPublishDiagnostics)) == files
+	})
+	waitForDiagStateReleased(t, s, conn)
+}
+
 // ---- project root ---------------------------------------------------------------
 
 // initializedServer runs initialize for a workspace rooted at root (which
