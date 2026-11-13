@@ -41,10 +41,14 @@ the schema).
 
 ## Non-obvious behavior / gotchas
 - **Config is loaded once, at LSP `initialize`**, from the workspace root
-  (or `RootURI`/cwd fallback). If `.php-diagls.json` isn't found, the server
-  calls `os.Exit(0)` silently (no client-visible error). Diagnostics/format
-  providers are cached after first load — editing `.php-diagls.json` has no
-  effect until the LSP session is restarted.
+  (or `RootURI`/cwd fallback). Without a usable `.php-diagls.json` the server
+  does not exit: it answers `initialize` with empty capabilities and goes
+  inert (`Server.inert`, `handleInert`) until shutdown/exit. A missing file
+  (`errors.Is(err, fs.ErrNotExist)` from `LoadConfig`) is silent; a file that
+  exists but is unreadable/invalid gets one `window/showMessage` error, sent
+  on `initialized`. Diagnostics/format providers are cached after first
+  load — editing `.php-diagls.json` has no effect until the LSP session is
+  restarted.
 - **The project root is the directory the config was loaded from**
   (`config.Config.ProjectRoot`, absolute). Tools run with the container's
   working directory assumed to be that root, so the server

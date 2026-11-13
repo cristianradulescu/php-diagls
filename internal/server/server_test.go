@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -293,19 +294,202 @@ func TestInitialize_DecodesPercentEncodedRoot(t *testing.T) {
 	}
 }
 
-func TestInitialize_MissingConfigExits(t *testing.T) {
-	s := New(newFakeConn())
-	exited := -1
-	s.exit = func(code int) { exited = code }
+// initializeWithoutConfig runs initialize for dir, which holds no usable
+// config, and checks the server answered it successfully with no
+// capabilities and without exiting.
+func initializeWithoutConfig(t *testing.T, dir string) (*Server, *fakeConn) {
+	t.Helper()
+	conn := newFakeConn()
+	s := New(conn)
+	s.exit = func(code int) { t.Fatalf("unexpected exit(%d) during initialize", code) }
 
 	r := newReply()
-	call(t, s, protocol.MethodInitialize, protocol.InitializeParams{RootURI: protocol.DocumentURI("file://" + t.TempDir())}, r)
+	call(t, s, protocol.MethodInitialize, protocol.InitializeParams{RootURI: protocol.DocumentURI("file://" + dir)}, r)
 
-	if exited != 0 {
-		t.Errorf("expected exit(0), got %d", exited)
+	if r.calls != 1 || r.err != nil {
+		t.Fatalf("initialize must still be answered successfully, got calls=%d err=%v", r.calls, r.err)
 	}
-	if r.err == nil {
-		t.Error("expected an error reply when config is missing")
+	result, ok := r.result.(protocol.InitializeResult)
+	if !ok {
+		t.Fatalf("unexpected result type %T", r.result)
+	}
+	caps, err := json.Marshal(result.Capabilities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(caps) != "{}" {
+		t.Errorf("an inert server must advertise no capabilities, got %s", caps)
+	}
+	if result.ServerInfo == nil || result.ServerInfo.Name != config.Name {
+		t.Errorf("unexpected server info: %+v", result.ServerInfo)
+	}
+	if s.serverConfig.IsInitialized() {
+		t.Error("config must stay uninitialized")
+	}
+	return s, conn
+}
+
+// Without a usable config the server stays alive with no capabilities. A
+// missing file is silent; a broken one is reported once, on initialized
+// (not during initialize, where some clients drop notifications).
+func TestInitialize_WithoutUsableConfigStaysInert(t *testing.T) {
+	tests := []struct {
+		name string
+		// config is written to .php-diagls.json; nil writes nothing.
+		config *string
+		// wantMessage are substrings of the one expected window message;
+		// nil means no message at all.
+		wantMessage []string
+	}{
+		{name: "missing config file"},
+		{
+			name:        "invalid JSON",
+			config:      ptr(`{"diagnosticsProviders": {},}`),
+			wantMessage: []string{"failed to parse config file", "invalid character", "restart the language server"},
+		},
+		{
+			name:        "missing diagnosticsProviders key",
+			config:      ptr(`{"otherConfig": "value"}`),
+			wantMessage: []string{"missing key diagnosticsProviders", "restart the language server"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, config.ConfigFileName)
+			if tt.config != nil {
+				if err := os.WriteFile(configPath, []byte(*tt.config), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			s, conn := initializeWithoutConfig(t, dir)
+			if msgs := conn.messages(); len(msgs) != 0 {
+				t.Errorf("nothing may be sent before the initialize result is processed, got %v", msgs)
+			}
+			notify(t, s, protocol.MethodInitialized, protocol.InitializedParams{})
+			// A repeated initialized must not repeat the message.
+			notify(t, s, protocol.MethodInitialized, protocol.InitializedParams{})
+
+			msgs := conn.notifications(protocol.MethodWindowShowMessage)
+			if tt.wantMessage == nil {
+				if len(msgs) != 0 {
+					t.Errorf("a missing config must not message the user, got %v", conn.messages())
+				}
+				return
+			}
+			if len(msgs) != 1 {
+				t.Fatalf("expected exactly one window message, got %v", conn.messages())
+			}
+			params := msgs[0].params.(*protocol.ShowMessageParams)
+			if params.Type != protocol.MessageTypeError {
+				t.Errorf("message type = %v, want error", params.Type)
+			}
+			for _, want := range append([]string{configPath}, tt.wantMessage...) {
+				if !strings.Contains(params.Message, want) {
+					t.Errorf("message %q should contain %q", params.Message, want)
+				}
+			}
+		})
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// An inert server must do nothing for whatever a client still sends it: no
+// analysis or formatting (providers installed after initialize are never
+// called), no publish, no message, and shutdown/exit still work.
+func TestInert_HandlersDoNothing(t *testing.T) {
+	dir := t.TempDir()
+	s, conn := initializeWithoutConfig(t, dir)
+	notify(t, s, protocol.MethodInitialized, protocol.InitializedParams{})
+
+	var calls atomic.Int32
+	s.diagnosticsProviders = []diagnostics.DiagnosticsProvider{&fakeProvider{id: "p", analyze: func(context.Context, diagnostics.File) ([]protocol.Diagnostic, error) {
+		calls.Add(1)
+		return []protocol.Diagnostic{diag(0, "x")}, nil
+	}}}
+	s.formattingProviders = []formatting.FormattingProvider{&fakeFormatter{format: func(_ context.Context, _ diagnostics.File, content string) (string, error) {
+		calls.Add(1)
+		return content + "changed", nil
+	}}}
+
+	uri := fileURI(dir, "a.php")
+	notify(t, s, protocol.MethodTextDocumentDidOpen, protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: uri, Text: "<?php\n"},
+	})
+	notify(t, s, protocol.MethodTextDocumentDidChange, protocol.DidChangeTextDocumentParams{
+		TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: uri}},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{{Text: "<?php\n$a = 1;\n"}},
+	})
+	notify(t, s, protocol.MethodTextDocumentDidSave, protocol.DidSaveTextDocumentParams{TextDocument: protocol.TextDocumentIdentifier{URI: uri}})
+	notify(t, s, protocol.MethodWorkspaceDidChangeWatchedFiles, protocol.DidChangeWatchedFilesParams{Changes: []*protocol.FileEvent{
+		{URI: uri, Type: protocol.FileChangeTypeChanged},
+		{URI: fileURI(dir, "b.php"), Type: protocol.FileChangeTypeDeleted},
+	}})
+	notify(t, s, protocol.MethodTextDocumentDidClose, protocol.DidCloseTextDocumentParams{TextDocument: protocol.TextDocumentIdentifier{URI: uri}})
+
+	tests := []struct {
+		name    string
+		method  string
+		params  interface{}
+		wantErr bool
+		check   func(t *testing.T, result interface{})
+	}{
+		{name: "formatting", method: protocol.MethodTextDocumentFormatting, params: formatParams(uri), check: func(t *testing.T, result interface{}) {
+			if edits, ok := result.([]protocol.TextEdit); !ok || len(edits) != 0 {
+				t.Errorf("expected no edits, got %#v", result)
+			}
+		}},
+		{name: "showConfig", method: protocol.MethodWorkspaceExecuteCommand, params: protocol.ExecuteCommandParams{Command: "php-diagls/showConfig"}, wantErr: true},
+		{name: "repeated initialize", method: protocol.MethodInitialize, params: protocol.InitializeParams{RootURI: protocol.DocumentURI("file://" + dir)}, check: func(t *testing.T, result interface{}) {
+			if r, ok := result.(protocol.InitializeResult); !ok || r.Capabilities.TextDocumentSync != nil {
+				t.Errorf("expected the inert result again, got %#v", result)
+			}
+		}},
+		{name: "hover", method: protocol.MethodTextDocumentHover, params: protocol.HoverParams{}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newReply()
+			call(t, s, tt.method, tt.params, r)
+			r.wait(t)
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.calls != 1 || (r.err != nil) != tt.wantErr {
+				t.Fatalf("calls=%d err=%v, wantErr=%v", r.calls, r.err, tt.wantErr)
+			}
+			if tt.check != nil {
+				tt.check(t, r.result)
+			}
+		})
+	}
+
+	// Scheduling is synchronous, so no timer or generation means nothing will run.
+	s.diagMu.Lock()
+	pending := len(s.diagTimers) + len(s.diagGen) + len(s.diagCancel)
+	s.diagMu.Unlock()
+	if pending != 0 {
+		t.Errorf("no diagnostics may be scheduled, got %d bookkeeping entries", pending)
+	}
+	time.Sleep(diagnosticsDebounceInterval + 100*time.Millisecond)
+	if n := calls.Load(); n != 0 {
+		t.Errorf("no provider may run, got %d calls", n)
+	}
+	conn.mu.Lock()
+	sent := conn.sent
+	conn.mu.Unlock()
+	if len(sent) != 0 {
+		t.Errorf("an inert server must send nothing, got %+v", sent)
+	}
+
+	exited := -1
+	s.exit = func(code int) { exited = code }
+	call(t, s, protocol.MethodShutdown, nil, newReply())
+	notify(t, s, protocol.MethodExit, nil)
+	if exited != 0 {
+		t.Errorf("expected exit(0) after shutdown, got %d", exited)
 	}
 }
 

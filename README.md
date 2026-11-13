@@ -71,6 +71,8 @@ Create a `.php-diagls.json` file in your project root directory to configure the
 
 > **Note:** The config is read once, from the root of the workspace your editor opens. That directory is the project root: tools run with it as their working directory in the container and are given file paths relative to it. PHP files outside it (another checkout, a stub, a file reached via go-to-definition) are skipped silently, and a `.php-diagls.json` in a subdirectory has no effect.
 
+> **Note:** Without a `.php-diagls.json` in the project root the server stays running but does nothing, silently, so it is safe to start it for every PHP project. If the file exists but can't be read or is invalid (e.g. broken JSON or no `diagnosticsProviders` key), the editor shows an error naming the file and the problem, and the server stays inactive; fix the file and restart the language server. Changes to the config always need a restart to take effect.
+
 ### Mago
 
 The `mago` provider runs [Mago](https://github.com/carthage-software/mago) inside the container. By default each file is checked with both `mago lint` and `mago analyze` (run concurrently); set `commands` to run only one of them. Diagnostics are reported with the source `mago lint` / `mago analyze` and the Mago issue code (e.g. `strict-types`, `invalid-argument`).

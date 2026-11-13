@@ -2,7 +2,9 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -47,6 +49,9 @@ func (config *Config) IsInitialized() bool {
 	return config.initialized
 }
 
+// LoadConfig loads ConfigFileName from projectRoot. When the file does not
+// exist the error matches fs.ErrNotExist (errors.Is); any other error means
+// the file exists but can't be read or is invalid, and names the file.
 func (config *Config) LoadConfig(projectRoot string) (*Config, error) {
 	projectRoot, err := filepath.Abs(projectRoot)
 	if err != nil {
@@ -54,27 +59,30 @@ func (config *Config) LoadConfig(projectRoot string) (*Config, error) {
 	}
 
 	configPath := filepath.Join(projectRoot, ConfigFileName)
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		return config, fmt.Errorf("config file not found: %s", configPath)
-	}
 
+	// A missing file is reported by wrapping the read error, so callers can
+	// tell it apart from a broken one with errors.Is(err, fs.ErrNotExist).
+	// Every other error means the file is there but unusable.
 	rawData, err := os.ReadFile(configPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return config, fmt.Errorf("config file not found: %w", err)
+	}
 	if err != nil {
 		return config, fmt.Errorf("failed to read config file: %w", err)
 	}
 
 	rawMap := make(map[string]json.RawMessage)
 	if err := json.Unmarshal(rawData, &rawMap); err != nil {
-		return config, fmt.Errorf("failed to parse config file: %w", err)
+		return config, fmt.Errorf("failed to parse config file %s: %w", configPath, err)
 	}
 
 	diagnosticsProvidersData := make(map[string]DiagnosticsProvider)
 	if rawProviders, exists := rawMap[ConfigItemDiagnosticsProviders]; exists {
 		if err := json.Unmarshal(rawProviders, &diagnosticsProvidersData); err != nil {
-			return config, fmt.Errorf("failed to parse diagnostics providers: %w", err)
+			return config, fmt.Errorf("failed to parse diagnostics providers in %s: %w", configPath, err)
 		}
 	} else {
-		return config, fmt.Errorf("no diagnostics providers configured (missing key %s)", ConfigItemDiagnosticsProviders)
+		return config, fmt.Errorf("no diagnostics providers configured in %s (missing key %s)", configPath, ConfigItemDiagnosticsProviders)
 	}
 
 	config.RawData = rawData

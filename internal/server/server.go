@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"sort"
@@ -57,10 +58,21 @@ type Server struct {
 	conn         Conn
 	serverConfig *config.Config
 
-	// exit is called when the server must terminate the process (no config
-	// at initialize, or the client's exit notification). Overridable so
-	// tests can observe it.
+	// exit is called when the server must terminate the process (the
+	// client's exit notification). Overridable so tests can observe it.
 	exit func(code int)
+
+	// inert is set when initialize found no usable config. The server then
+	// advertised no capabilities and, until shutdown/exit, does nothing (see
+	// handleInert): it never runs a tool or messages the user on its own.
+	inert atomic.Bool
+
+	// pendingConfigError is the message telling the user why an existing
+	// config file couldn't be loaded. It is shown once, on initialized
+	// (taking it), rather than during initialize, since some clients drop
+	// notifications that arrive before they've processed the initialize
+	// result.
+	pendingConfigError atomic.Pointer[string]
 
 	// shutdownReceived records whether a shutdown request arrived, which
 	// decides the process exit code on exit (LSP spec: 0 if so, else 1).
@@ -126,6 +138,10 @@ func New(conn Conn) *Server {
 func (s *Server) Handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	log.Printf("%s%s Received request: %s", logging.LogTagLSP, logging.LogTagServer, req.Method())
 
+	if s.inert.Load() {
+		return s.handleInert(ctx, reply, req)
+	}
+
 	switch req.Method() {
 	case protocol.MethodInitialize:
 		return s.handleInitialize(ctx, reply, req)
@@ -164,6 +180,46 @@ func (s *Server) Handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc
 	}
 }
 
+// handleInert handles every message once initialize found no usable config.
+// The client was told the server has no capabilities, so a conforming client
+// sends nothing but initialized, shutdown and exit; anything else is answered
+// without doing work: no analysis, no tool run, no publish and no message.
+func (s *Server) handleInert(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
+	switch req.Method() {
+	case protocol.MethodInitialize:
+		// A repeated initialize: the config isn't reloaded, so the answer
+		// stays the same.
+		return reply(ctx, inertInitializeResult(), nil)
+	case protocol.MethodInitialized:
+		return s.handleInitialized(ctx, reply, req)
+	case protocol.MethodShutdown:
+		return s.handleShutdown(ctx, reply, req)
+	case protocol.MethodExit:
+		return s.handleExit(ctx, reply, req)
+	case protocol.MethodTextDocumentFormatting:
+		// Not advertised; no edits is the reply that can't disturb a client
+		// that formats on save regardless.
+		return reply(ctx, []protocol.TextEdit{}, nil)
+	}
+
+	if _, isRequest := req.(*jsonrpc2.Call); isRequest {
+		log.Printf("%s%s Inactive (no usable config), rejecting request: %s", logging.LogTagLSP, logging.LogTagServer, req.Method())
+		return reply(ctx, nil, methodNotFoundError(req.Method()))
+	}
+	log.Printf("%s%s Inactive (no usable config), ignoring notification: %s", logging.LogTagLSP, logging.LogTagServer, req.Method())
+	return nil
+}
+
+// inertInitializeResult is the initialize result of a server without a usable
+// config: no capabilities at all (no text sync, formatting or commands), so
+// the client has no reason to send it anything until shutdown.
+func inertInitializeResult() protocol.InitializeResult {
+	return protocol.InitializeResult{
+		Capabilities: protocol.ServerCapabilities{},
+		ServerInfo:   serverInfo(),
+	}
+}
+
 // methodNotFoundError builds the JSON-RPC MethodNotFound error to reply with
 // to a request the server doesn't implement. It's built with Errorf rather
 // than by wrapping jsonrpc2.ErrMethodNotFound (as jsonrpc2.MethodNotFoundHandler
@@ -196,7 +252,13 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 		log.Printf("%s%s Client info: name=%s, version=%s", logging.LogTagLSP, logging.LogTagServer, params.ClientInfo.Name, params.ClientInfo.Version)
 	}
 
-	// Load configuration. Show warning if not found and exit
+	// Load the configuration. Without a usable one the server stays alive but
+	// inert rather than exiting: clients report a server that exits or fails
+	// initialize (VS Code restarts it and then gives up with an error, Neovim
+	// prints an error), while an initialized server with no capabilities is
+	// simply left alone until shutdown. A missing file is the normal case for
+	// a PHP project that doesn't use php-diagls, so it stays silent; a file
+	// that exists but can't be loaded is a mistake the user is told about.
 	if !s.serverConfig.IsInitialized() {
 		// Determine project root from workspace folder URI or RootURI
 		projectRoot := ""
@@ -211,9 +273,15 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 		serverConfig, err := s.serverConfig.LoadConfig(projectRoot)
 		if err != nil {
-			log.Printf("%s%s No config: %v", logging.LogTagLSP, logging.LogTagServer, err)
-			s.exit(0)
-			return reply(ctx, nil, fmt.Errorf("no config: %w", err))
+			s.inert.Store(true)
+			if errors.Is(err, fs.ErrNotExist) {
+				log.Printf("%s%s No config, staying inactive for this session: %v", logging.LogTagLSP, logging.LogTagServer, err)
+			} else {
+				message := fmt.Sprintf("%s is inactive for this workspace: %v. Fix it and restart the language server.", config.Name, err)
+				log.Printf("%s%s %s", logging.LogTagLSP, logging.LogTagServer, message)
+				s.pendingConfigError.Store(&message)
+			}
+			return reply(ctx, inertInitializeResult(), nil)
 		}
 		s.serverConfig = serverConfig
 
@@ -232,6 +300,10 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 
 func (s *Server) handleInitialized(ctx context.Context, reply jsonrpc2.Replier, _ jsonrpc2.Request) error {
 	log.Printf("%s%s Client initialized successfully", logging.LogTagLSP, logging.LogTagServer)
+
+	if message := s.pendingConfigError.Swap(nil); message != nil {
+		s.showWindowMessage(ctx, protocol.MessageTypeError, *message)
+	}
 
 	return reply(ctx, nil, nil)
 }

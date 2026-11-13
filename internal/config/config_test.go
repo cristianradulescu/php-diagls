@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -222,11 +224,73 @@ func TestConfig_LoadConfig_FileNotFound(t *testing.T) {
 	_, err := cfg.LoadConfig("/non/existent/path")
 
 	if err == nil {
-		t.Error("Expected error for non-existent config file")
+		t.Fatal("Expected error for non-existent config file")
 	}
 
 	if !containsString(err.Error(), "config file not found") {
 		t.Errorf("Expected 'config file not found' error, got: %s", err.Error())
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a missing config file must match fs.ErrNotExist, got: %v", err)
+	}
+}
+
+// Only a missing file matches fs.ErrNotExist: the server stays quiet for it,
+// while every other failure is reported to the user and must name the file.
+func TestConfig_LoadConfig_ErrorKinds(t *testing.T) {
+	tests := []struct {
+		name string
+		// setup prepares dir; a nil setup leaves it empty.
+		setup        func(t *testing.T, configPath string)
+		wantNotExist bool
+	}{
+		{name: "missing file", wantNotExist: true},
+		{name: "invalid JSON", setup: func(t *testing.T, configPath string) {
+			writeFile(t, configPath, `{"diagnosticsProviders": {},}`)
+		}},
+		{name: "missing diagnosticsProviders key", setup: func(t *testing.T, configPath string) {
+			writeFile(t, configPath, `{"otherConfig": "value"}`)
+		}},
+		{name: "invalid diagnosticsProviders", setup: func(t *testing.T, configPath string) {
+			writeFile(t, configPath, `{"diagnosticsProviders": []}`)
+		}},
+		{name: "unreadable (a directory)", setup: func(t *testing.T, configPath string) {
+			if err := os.Mkdir(configPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, config.ConfigFileName)
+			if tt.setup != nil {
+				tt.setup(t, configPath)
+			}
+
+			cfg := &config.Config{}
+			_, err := cfg.LoadConfig(dir)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := errors.Is(err, fs.ErrNotExist); got != tt.wantNotExist {
+				t.Errorf("errors.Is(err, fs.ErrNotExist) = %v, want %v (err: %v)", got, tt.wantNotExist, err)
+			}
+			if !containsString(err.Error(), configPath) {
+				t.Errorf("error should name %s, got: %v", configPath, err)
+			}
+			if cfg.IsInitialized() {
+				t.Error("a failed load must leave the config uninitialized")
+			}
+		})
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
