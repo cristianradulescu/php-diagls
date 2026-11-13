@@ -5,12 +5,10 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf16"
 
 	"go.lsp.dev/protocol"
@@ -166,36 +164,12 @@ func EnsureDiagnosticsArray(diagnostics []protocol.Diagnostic) []protocol.Diagno
 	return diagnostics
 }
 
-func SnakeCaseToHumanReadable(stringToConvert string) string {
-	stringToConvert = strings.Trim(stringToConvert, "_")
-	if stringToConvert == "" {
-		return ""
-	}
-
-	parts := strings.Split(stringToConvert, "_")
-	runes := []rune(parts[0])
-	runes[0] = unicode.ToUpper(runes[0])
-	parts[0] = string(runes)
-
-	return strings.Join(parts, " ")
-
-}
-
 // UTF16Length returns the length of s in UTF-16 code units, which is what LSP
 // positions count by default. Runes outside the Basic Multilingual Plane count
 // as 2 (a surrogate pair). Each byte of invalid UTF-8 is decoded as U+FFFD and
 // counts as 1, so the function is defined for any input.
 func UTF16Length(s string) uint32 {
 	return uint32(len(utf16.Encode([]rune(s))))
-}
-
-// CopyFile copies a file from src to dst
-func CopyFile(src, dst string) error {
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dst, data, 0644)
 }
 
 // HunkStartOffset parses a unified diff hunk header ("@@ -l,s +l,s @@") and
