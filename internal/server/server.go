@@ -85,9 +85,25 @@ type Server struct {
 	formattingOnce      sync.Once
 	formattingProviders []formatting.FormattingProvider
 
-	// In-memory document cache for synchronized content
+	// Open documents, and the ones closed within the last reloadWindow (see
+	// openDocument). docMu guards both maps and the documents in them.
 	docMu     sync.RWMutex
-	documents map[protocol.DocumentURI]string
+	documents map[protocol.DocumentURI]*document
+	closed    map[protocol.DocumentURI]closedDocument
+
+	// publishMu makes storing a run's results and publishing them one step,
+	// so that a document's own run, a re-check and didClose can't publish in
+	// a different order than they changed the state. Taken before docMu and
+	// diagMu, never while holding them.
+	publishMu sync.Mutex
+
+	// analysisSeq numbers the analyses (own runs and re-checks) in the order
+	// they start, which decides whose results are the newer ones.
+	analysisSeq atomic.Uint64
+
+	// recheck re-analyses the open documents another file's change may have
+	// affected (see scheduleRecheck).
+	recheck recheckState
 
 	// Debounce for diagnostics (per-file) with last-wins strategy.
 	// diagGen holds each URI's latest generation, drawn from the server-wide
@@ -122,7 +138,8 @@ func New(conn Conn) *Server {
 		conn:         conn,
 		serverConfig: &config.Config{},
 		exit:         os.Exit,
-		documents:    make(map[protocol.DocumentURI]string),
+		documents:    make(map[protocol.DocumentURI]*document),
+		closed:       make(map[protocol.DocumentURI]closedDocument),
 		diagTimers:   make(map[protocol.DocumentURI]*time.Timer),
 		diagGen:      make(map[protocol.DocumentURI]uint64),
 		diagCancel:   make(map[protocol.DocumentURI]diagnosticsRun),
@@ -130,6 +147,7 @@ func New(conn Conn) *Server {
 
 		diagnosticsTimeout: diagnosticsTimeout,
 		timeoutReported:    make(map[string]bool),
+		recheck:            recheckState{delay: recheckDelay, failureReported: make(map[string]bool)},
 	}
 
 	return s
@@ -321,6 +339,9 @@ func (s *Server) handleExecuteCommand(ctx context.Context, reply jsonrpc2.Replie
 	case getFullLspCommandName(LspCommandNameShowConfig):
 		return s.handleShowConfigCommand(ctx, reply)
 
+	case getFullLspCommandName(LspCommandNameRefresh):
+		return s.handleRefreshCommand(ctx, reply)
+
 	default:
 		return reply(ctx, nil, fmt.Errorf("unknown command: %s", params.Command))
 	}
@@ -341,8 +362,13 @@ func (s *Server) handleDidOpen(ctx context.Context, _ jsonrpc2.Replier, req json
 		return nil
 	}
 
-	s.setDocumentContent(params.TextDocument.URI, params.TextDocument.Text)
+	reloaded := s.openDocument(params.TextDocument.URI, params.TextDocument.Text)
 	s.scheduleDiagnostics(params.TextDocument.URI)
+	if reloaded {
+		// Changed on disk, maybe as one of many files (a branch switch), so
+		// its own run may be too early as well: re-check it with the others.
+		s.scheduleRecheck("", s.recheck.delay)
+	}
 
 	return nil
 }
@@ -380,7 +406,11 @@ func (s *Server) handleDidSave(ctx context.Context, _ jsonrpc2.Replier, req json
 		s.setDocumentContent(params.TextDocument.URI, params.Text)
 	}
 
+	changed := s.markDocumentSaved(params.TextDocument.URI)
 	s.scheduleDiagnosticsPriority(params.TextDocument.URI)
+	if changed {
+		s.scheduleRecheck(params.TextDocument.URI, s.recheck.delay)
+	}
 
 	return nil
 }
@@ -407,8 +437,11 @@ func (s *Server) handleDidChangeWatchedFiles(ctx context.Context, _ jsonrpc2.Rep
 				// diagnostics for the missing file after the empty list (or
 				// report the tools failing on it). An open document's buffer
 				// stays cached: the editor still owns it and will close it.
+				s.publishMu.Lock()
 				s.cancelScheduledDiagnostics(change.URI)
+				s.forgetResults(change.URI)
 				s.publishDiagnostics(ctx, change.URI, []protocol.Diagnostic{})
+				s.publishMu.Unlock()
 			}
 		}
 	}
@@ -425,7 +458,9 @@ func (s *Server) handleDidClose(ctx context.Context, _ jsonrpc2.Replier, req jso
 		return nil
 	}
 
-	s.deleteDocumentContent(params.TextDocument.URI)
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	s.closeDocument(params.TextDocument.URI)
 	s.cancelScheduledDiagnostics(params.TextDocument.URI)
 	s.publishDiagnostics(ctx, params.TextDocument.URI, []protocol.Diagnostic{})
 
@@ -555,25 +590,6 @@ func (s *Server) publishDiagnostics(ctx context.Context, uri protocol.DocumentUR
 	}
 }
 
-func (s *Server) setDocumentContent(uri protocol.DocumentURI, content string) {
-	s.docMu.Lock()
-	defer s.docMu.Unlock()
-	s.documents[uri] = content
-}
-
-func (s *Server) getDocumentContent(uri protocol.DocumentURI) (string, bool) {
-	s.docMu.RLock()
-	defer s.docMu.RUnlock()
-	content, exists := s.documents[uri]
-	return content, exists
-}
-
-func (s *Server) deleteDocumentContent(uri protocol.DocumentURI) {
-	s.docMu.Lock()
-	defer s.docMu.Unlock()
-	delete(s.documents, uri)
-}
-
 func (s *Server) scheduleDiagnostics(uri protocol.DocumentURI) {
 	s.diagMu.Lock()
 
@@ -619,7 +635,8 @@ func (s *Server) runDiagnostics(uri protocol.DocumentURI, gen uint64) {
 	defer s.finishDiagnosticsRun(uri, gen, cancel)
 
 	filePath := utils.URIToPath(uri)
-	diags, timedOut := s.collectDiagnostics(ctx, filePath)
+	seq := s.analysisSeq.Add(1)
+	results, timedOut := s.collectDiagnostics(ctx, filePath)
 
 	if !s.isCurrentGeneration(uri, gen) {
 		return
@@ -630,7 +647,14 @@ func (s *Server) runDiagnostics(uri protocol.DocumentURI, gen uint64) {
 		return
 	}
 
-	s.publishDiagnostics(context.Background(), uri, diags)
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	// Check again: the document may have been closed or its run superseded
+	// while waiting for the lock.
+	if !s.isCurrentGeneration(uri, gen) {
+		return
+	}
+	s.publishDiagnostics(context.Background(), uri, s.storeRunResults(uri, seq, results))
 }
 
 func (s *Server) isCurrentGeneration(uri protocol.DocumentURI, gen uint64) bool {
@@ -815,21 +839,24 @@ func (s *Server) loadDiagnosticsProviders() []diagnostics.DiagnosticsProvider {
 	return s.diagnosticsProviders
 }
 
+// isIgnoredPath reports whether filePath is in a directory whose files are
+// never analyzed.
+func isIgnoredPath(filePath string) bool {
+	return strings.Contains(filePath, "/vendor/") || strings.Contains(filePath, "/var/cache/")
+}
+
 // collectDiagnostics runs every provider on filePath concurrently under ctx
-// and merges their diagnostics. It also returns the names of providers that
+// and returns their diagnostics by provider id. It also returns the names of providers that
 // were cut short by ctx's deadline (sorted); their partial results are
 // dropped and they are not reported as failures here, since the caller
 // decides what a timeout means for the file. A file outside the project root
 // gets no diagnostics, without running any provider.
-func (s *Server) collectDiagnostics(ctx context.Context, filePath string) ([]protocol.Diagnostic, []string) {
-	var diags []protocol.Diagnostic
+func (s *Server) collectDiagnostics(ctx context.Context, filePath string) (map[string][]protocol.Diagnostic, []string) {
+	diags := make(map[string][]protocol.Diagnostic)
 	var timedOut []string
 
-	ignoredDirs := []string{"/vendor/", "/var/cache/"}
-	for _, dir := range ignoredDirs {
-		if strings.Contains(filePath, dir) {
-			return diags, nil
-		}
+	if isIgnoredPath(filePath) {
+		return diags, nil
 	}
 
 	file, ok := s.projectFile(filePath, "diagnostics")
@@ -872,7 +899,7 @@ func (s *Server) collectDiagnostics(ctx context.Context, filePath string) ([]pro
 			}
 
 			mu.Lock()
-			diags = append(diags, providerDiagnostics...)
+			diags[p.Id()] = providerDiagnostics
 			mu.Unlock()
 		}()
 	}

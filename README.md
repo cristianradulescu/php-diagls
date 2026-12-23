@@ -5,7 +5,7 @@ A Language Server Protocol (LSP) implementation for PHP that provides dynamic di
 ## Features
 
 - **Docker Integration**: Run PHP CS Fixer and other tools inside Docker containers
-- **Diagnostics**: Code analysis and issue detection, run when a file is opened, saved, or changed on disk
+- **Diagnostics**: Code analysis and issue detection, run when a file is opened or saved, and again when a change in another file may affect it (see [When Diagnostics Run](#when-diagnostics-run))
 - **Document Formatting**: Automatic code formatting using php-cs-fixer or Mago
 - **Configurable**: Use `.php-diagls.json` configuration files for project-specific settings
 
@@ -78,10 +78,19 @@ Create a `.php-diagls.json` file in your project root directory to configure the
 The `mago` provider runs [Mago](https://github.com/carthage-software/mago) inside the container. By default each file is checked with both `mago lint` and `mago analyze` (run concurrently); set `commands` to run only one of them. Diagnostics are reported with the source `mago lint` / `mago analyze` and the Mago issue code (e.g. `strict-types`, `invalid-argument`).
 
 - `configFile` is passed as Mago's `--config`; without it, Mago uses `mago.toml` from the project root (the container's working directory).
-- `mago analyze` is given only the current file, so it can only resolve classes and functions from other files when your `mago.toml` lists them under `[source] paths` (e.g. `paths = ["src", "tests"]`, plus `includes = ["vendor"]` for dependencies). Without that, expect false `non-existent-class` errors.
+- `mago analyze` is given only the current file (or the open files, in a re-check), so it can only resolve classes and functions from other files when your `mago.toml` lists them under `[source] paths` (e.g. `paths = ["src", "tests"]`, plus `includes = ["vendor"]` for dependencies). Without that, expect false `non-existent-class` errors.
 - With `format.enabled`, formatting pipes the buffer through `mago format --stdin-input`. The server formats with a single provider, and `phpcsfixer` takes precedence when both have formatting enabled (see [Choosing a Formatter](#choosing-a-formatter)).
 
 The Docker image in `docker/Dockerfile` ships `/usr/local/bin/mago` (see [Docker Image](#docker-image)).
+
+## When Diagnostics Run
+
+- **Opening or saving a file** runs every enabled tool on it. The tools read the file from disk, so unsaved edits are not checked.
+- **Saving a change** also re-checks the other open files about a second later, because `phpstan` and `mago analyze` look at more than one file: renaming a method in one file can break another. Each of these tools runs once for all open files together. `php-cs-fixer`, `php -l` and Mago with `commands: ["lint"]` judge each file on its own and are not re-run.
+- **Files changed outside the editor** (a branch switch, a coding agent) are picked up when they are open and the editor reloads them, which Neovim does by itself (`autoread`; immediately since 0.13). This re-checks all open files, too.
+- **The `php-diagls/refresh` command** re-checks all open files with `phpstan` and `mago analyze` right away. Use it after changes in files that aren't open, such as `composer install`.
+
+Open files with unsaved edits are left out of a re-check until they are saved. If a re-check fails or times out, the previous diagnostics stay and the editor shows one warning.
 
 ## Docker Image
 
@@ -174,6 +183,20 @@ Then in the LSP configuration:
 
 ```lua
 vim.lsp.enable({'php-diagls'})
+```
+
+To re-check the open files whenever Neovim gets the focus back, e.g. after switching branches or running Composer in another window:
+
+```lua
+vim.api.nvim_create_autocmd('FocusGained', {
+  callback = function()
+    for _, client in ipairs(vim.lsp.get_clients({ name = 'php-diagls' })) do
+      if client:supports_method('workspace/executeCommand') then
+        client:request('workspace/executeCommand', { command = 'php-diagls/refresh' })
+      end
+    end
+  end,
+})
 ```
 
 #### Formatting Commands

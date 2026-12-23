@@ -11,6 +11,7 @@ const (
 	LspCommandPrefix         = config.Name
 	LspCommandSeparator      = "/"
 	LspCommandNameShowConfig = "showConfig"
+	LspCommandNameRefresh    = "refresh"
 )
 
 func serverCapabilities() protocol.ServerCapabilities {
@@ -23,6 +24,7 @@ func serverCapabilities() protocol.ServerCapabilities {
 		ExecuteCommandProvider: &protocol.ExecuteCommandOptions{
 			Commands: []string{
 				getFullLspCommandName(LspCommandNameShowConfig),
+				getFullLspCommandName(LspCommandNameRefresh),
 			},
 		},
 		DocumentFormattingProvider: true,

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -83,23 +84,65 @@ func (dp *Mago) Analyze(ctx context.Context, file File) ([]protocol.Diagnostic, 
 		return nil, nil
 	}
 
+	diagnostics, err := dp.analyzeFiles(ctx, []File{file})
+	return diagnostics[file.Path], err
+}
+
+// AnalyzesAcrossFiles reports whether `mago analyze` is run, which resolves
+// symbols from other files; `mago lint` looks at each file on its own.
+func (dp *Mago) AnalyzesAcrossFiles() bool {
+	return slices.Contains(dp.commands, MagoCommandAnalyze)
+}
+
+// AnalyzeBatch runs every configured command, not only analyze, so that the
+// result can replace what Analyze returned for the same files.
+func (dp *Mago) AnalyzeBatch(ctx context.Context, files []File) (map[string][]protocol.Diagnostic, error) {
+	files = includedFiles(files, dp.config.ExcludePaths)
+	if len(files) == 0 {
+		return nil, nil
+	}
+
+	diagnostics, err := dp.analyzeFiles(ctx, files)
+	if err != nil {
+		return nil, err
+	}
+	return diagnostics, nil
+}
+
+// analyzeFiles runs each configured command once for all files, concurrently,
+// and returns the merged diagnostics of each file, keyed by File.Path. When a
+// command fails, the other's diagnostics are returned alongside its error.
+func (dp *Mago) analyzeFiles(ctx context.Context, files []File) (map[string][]protocol.Diagnostic, error) {
 	// mago reports byte offsets; the file on disk is what it analyzed, so
 	// read it once to turn those into LSP line/character positions.
-	content, _ := os.ReadFile(file.Path)
+	contents := make([][]byte, len(files))
+	for i, file := range files {
+		contents[i], _ = os.ReadFile(file.Path)
+	}
 
-	results := make([][]protocol.Diagnostic, len(dp.commands))
+	reports := make([]MagoReport, len(dp.commands))
 	errs := make([]error, len(dp.commands))
 	var wg sync.WaitGroup
 	for i, command := range dp.commands {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], errs[i] = dp.runCommand(ctx, command, file.RelativePath, content)
+			reports[i], errs[i] = dp.runCommand(ctx, command, files)
 		}()
 	}
 	wg.Wait()
 
-	return mergeMagoDiagnostics(results), errors.Join(errs...)
+	diagnostics := make(map[string][]protocol.Diagnostic, len(files))
+	for i, file := range files {
+		// A failed command's report is empty.
+		results := make([][]protocol.Diagnostic, len(dp.commands))
+		for j, command := range dp.commands {
+			results[j] = dp.diagnosticsFromReport(reports[j], command, file.RelativePath, contents[i])
+		}
+		diagnostics[file.Path] = mergeMagoDiagnostics(results)
+	}
+
+	return diagnostics, errors.Join(errs...)
 }
 
 // mergeMagoDiagnostics concatenates per-command diagnostics, dropping any
@@ -126,25 +169,26 @@ func mergeMagoDiagnostics(results [][]protocol.Diagnostic) []protocol.Diagnostic
 	return merged
 }
 
-func (dp *Mago) runCommand(ctx context.Context, command string, relativeFilePath string, content []byte) ([]protocol.Diagnostic, error) {
+// runCommand runs one mago command on files and returns its report.
+func (dp *Mago) runCommand(ctx context.Context, command string, files []File) (MagoReport, error) {
 	result := container.RunCommandInContainer(
 		ctx,
 		dp.config.Container,
-		fmt.Sprintf("%s%s %s --reporting-format=json %s", utils.ShellQuote(dp.config.Path), dp.configArg(), command, utils.ShellQuote(relativeFilePath)),
+		fmt.Sprintf("%s%s %s --reporting-format=json %s", utils.ShellQuote(dp.config.Path), dp.configArg(), command, quotedRelativePaths(files)),
 	)
 
 	if result.Err != nil {
-		return []protocol.Diagnostic{}, fmt.Errorf("running mago %s: %w", command, result.Err)
+		return MagoReport{}, fmt.Errorf("running mago %s: %w", command, result.Err)
 	}
 
 	// mago exits 1 when it reports errors but still prints the JSON report;
 	// output that doesn't parse means it never got that far.
 	var report MagoReport
 	if err := json.Unmarshal(result.Stdout, &report); err != nil {
-		return []protocol.Diagnostic{}, fmt.Errorf("mago %s produced no report (exit %d): %s", command, result.ExitCode, utils.SummarizeOutput(result.Stderr, result.Stdout))
+		return MagoReport{}, fmt.Errorf("mago %s produced no report (exit %d): %s", command, result.ExitCode, utils.SummarizeOutput(result.Stderr, result.Stdout))
 	}
 
-	return dp.diagnosticsFromReport(report, command, relativeFilePath, content), nil
+	return report, nil
 }
 
 // configArg returns mago's global --config option (which must precede the

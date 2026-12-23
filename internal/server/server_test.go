@@ -229,7 +229,7 @@ func TestServerCapabilities(t *testing.T) {
 		t.Errorf("unexpected sync options: %+v", sync)
 	}
 	cmds := caps.ExecuteCommandProvider.Commands
-	if len(cmds) != 1 || cmds[0] != "php-diagls/showConfig" {
+	if len(cmds) != 2 || cmds[0] != "php-diagls/showConfig" || cmds[1] != "php-diagls/refresh" {
 		t.Errorf("unexpected commands: %v", cmds)
 	}
 	if info := serverInfo(); info.Name != config.Name || info.Version != config.Version {

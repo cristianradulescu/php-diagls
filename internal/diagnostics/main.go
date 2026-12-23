@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cristianradulescu/php-diagls/internal/config"
@@ -27,6 +28,43 @@ type DiagnosticsProvider interface {
 	Id() string
 	Name() string
 	Analyze(ctx context.Context, file File) ([]protocol.Diagnostic, error)
+}
+
+// BatchAnalyzer is implemented by providers whose tool looks at other files too
+// (types, signatures), so that a file's diagnostics can go stale without the
+// file itself changing. The server uses it to re-check the open files after
+// another file changed, with one tool run for all of them.
+type BatchAnalyzer interface {
+	DiagnosticsProvider
+	// AnalyzesAcrossFiles reports whether the provider, as configured, runs
+	// anything whose result depends on other files. If not, re-checking
+	// unchanged files with it is pointless.
+	AnalyzesAcrossFiles() bool
+	// AnalyzeBatch analyzes files in one tool run and returns the diagnostics
+	// of each, keyed by File.Path: the same ones Analyze would return for the
+	// file on its own. Files the provider excludes are missing from the
+	// result. Unlike Analyze it returns no partial results with an error.
+	AnalyzeBatch(ctx context.Context, files []File) (map[string][]protocol.Diagnostic, error)
+}
+
+// includedFiles returns the files that excludePaths doesn't exclude.
+func includedFiles(files []File, excludePaths []string) []File {
+	var included []File
+	for _, file := range files {
+		if !utils.IsPathExcluded(file.RelativePath, excludePaths) {
+			included = append(included, file)
+		}
+	}
+	return included
+}
+
+// quotedRelativePaths returns the files' relative paths as shell arguments.
+func quotedRelativePaths(files []File) string {
+	quoted := make([]string, len(files))
+	for i, file := range files {
+		quoted[i] = utils.ShellQuote(file.RelativePath)
+	}
+	return strings.Join(quoted, " ")
 }
 
 // FormatTimeoutError is returned by Format when it was cut short by the

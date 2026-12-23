@@ -37,7 +37,9 @@ add a case in `internal/formatting/factory.go`. Update
 `schema/php-diagls.schema.json` and `.php-diagls.example.json` to match any
 new config fields (schema uses `additionalProperties: false`, so new fields
 must be added explicitly or config validation breaks for editors that use
-the schema).
+the schema). If the tool's result for a file depends on other files, also
+implement `BatchAnalyzer` (`AnalyzeBatch` must return for each file what
+`Analyze` would return for it alone).
 
 ## Non-obvious behavior / gotchas
 - **Config is loaded once, at LSP `initialize`**, from the workspace root
@@ -60,6 +62,25 @@ the schema).
   `.php-diagls.json` files are ignored. `RelativeToRoot` compares paths
   lexically first and falls back to resolving symlinks on both sides (a
   missing file via its nearest existing ancestor).
+- **Open files are re-checked when another file changes** (`recheck.go`),
+  because `phpstan` and `mago analyze` results depend on other files. Triggers:
+  a save that changed the content (re-checks the others), a reload with new
+  content, i.e. didClose + didOpen within `reloadWindow`, which is what
+  Neovim's `autoread` sends (re-checks all), and the `php-diagls/refresh`
+  command. After `recheckDelay` each `BatchAnalyzer` runs once for all open
+  files; files whose buffer differs from disk are left out. A running re-check
+  is never cancelled (the tool would keep running in the container); the next
+  one waits for it. On failure the old diagnostics stay.
+- **Diagnostics are stored per provider for open documents** (`documents.go`),
+  since a publish replaces everything the client shows for a file. Own runs and
+  re-checks are numbered at their start (`analysisSeq`) and the later-started
+  result wins per provider. Store + publish happen under `publishMu`.
+- **phpstan reports trait errors only if a class using the trait is in the same
+  run**, so batches drop them (unless that class is in the trait's own file);
+  otherwise they would come and go with whichever other files are open.
+- **`workspace/didChangeWatchedFiles` is handled but never registered for**, so
+  only clients configured to send it do; Neovim on Linux never does. It runs
+  the changed file itself and doesn't trigger a re-check.
 - **Explicit file paths bypass php-cs-fixer's own `Finder`/`exclude()`
   config.** Because php-diagls always invokes `php-cs-fixer fix <path> ...`
   with an explicit file argument (never bare `fix` for discovery), the
