@@ -397,3 +397,42 @@ func TestConstants(t *testing.T) {
 func containsString(s, substr string) bool {
 	return len(substr) == 0 || len(s) >= len(substr) && (s == substr || containsString(s[1:], substr) || (len(s) > 0 && s[:len(substr)] == substr))
 }
+
+func TestConfig_LoadConfig_LocalProviders(t *testing.T) {
+	tests := []struct {
+		name      string
+		provider  string
+		wantLocal bool
+		wantPath  string
+	}{
+		{name: "no container", provider: `{"path": "/usr/bin/php"}`, wantLocal: true, wantPath: "/usr/bin/php"},
+		{name: "empty container", provider: `{"container": "", "path": "vendor/bin/phpstan"}`, wantLocal: true, wantPath: "vendor/bin/phpstan"},
+		// The shell would look a bare name up in PATH.
+		{name: "file in the project root", provider: `{"path": "phpstan.phar"}`, wantLocal: true, wantPath: "./phpstan.phar"},
+		{name: "no path", provider: `{}`, wantLocal: true, wantPath: ""},
+		{name: "container", provider: `{"container": "php", "path": "/usr/bin/php"}`, wantPath: "/usr/bin/php"},
+		{name: "container with a bare name", provider: `{"container": "php", "path": "php"}`, wantPath: "php"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, config.ConfigFileName), `{"diagnosticsProviders": {"tool": `+tt.provider+`}}`)
+
+			cfg, err := (&config.Config{}).LoadConfig(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider := cfg.DiagnosticsProviders["tool"]
+			if provider.IsLocal() != tt.wantLocal {
+				t.Errorf("IsLocal() = %v, want %v", provider.IsLocal(), tt.wantLocal)
+			}
+			if provider.Path != tt.wantPath {
+				t.Errorf("Path = %q, want %q", provider.Path, tt.wantPath)
+			}
+			if provider.ProjectRoot != dir {
+				t.Errorf("ProjectRoot = %q, want %q", provider.ProjectRoot, dir)
+			}
+		})
+	}
+}

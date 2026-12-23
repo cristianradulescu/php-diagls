@@ -43,9 +43,9 @@ func (dp *PhpLint) Analyze(ctx context.Context, file File) ([]protocol.Diagnosti
 		return diagnostics, nil
 	}
 
-	result := container.RunCommandInContainer(
+	result := runTool(
 		ctx,
-		dp.config.Container,
+		dp.config,
 		fmt.Sprintf("%s -l %s 2>&1", utils.ShellQuote(dp.config.Path), utils.ShellQuote(file.RelativePath)),
 	)
 

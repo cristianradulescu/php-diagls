@@ -20,7 +20,8 @@ type File struct {
 	// Path is the file's absolute path on the host.
 	Path string
 	// RelativePath is Path relative to the project root, which is the tools'
-	// working directory inside the container. It is always inside the root.
+	// working directory, in the container or on the host. It is always inside
+	// the root.
 	RelativePath string
 }
 
@@ -116,6 +117,15 @@ func toolExitError(tool string, exitCode int, stderr, stdout []byte) error {
 	return fmt.Errorf("%s failed (exit %d): %s", tool, exitCode, utils.SummarizeOutput(stderr, stdout))
 }
 
+// runTool runs cmd where cfg says the provider's tool is installed: in its
+// container, or on the host in the project root if it has none.
+func runTool(ctx context.Context, cfg config.DiagnosticsProvider, cmd string, stdin ...string) *container.CommandResult {
+	if cfg.IsLocal() {
+		return container.RunCommandLocally(ctx, cfg.ProjectRoot, cmd, stdin...)
+	}
+	return container.RunCommandInContainer(ctx, cfg.Container, cmd, stdin...)
+}
+
 func NewDiagnosticsProvider(providerId string, providerConfig config.DiagnosticsProvider) (DiagnosticsProvider, error) {
 	err := validateProviderConfig(providerConfig)
 	if err != nil {
@@ -140,6 +150,10 @@ func NewDiagnosticsProvider(providerId string, providerConfig config.Diagnostics
 }
 
 func validateProviderConfig(providerConfig config.DiagnosticsProvider) error {
+	if providerConfig.IsLocal() {
+		return container.ValidateLocalBinary(providerConfig.ProjectRoot, providerConfig.Path)
+	}
+
 	err := container.ValidateContainer(providerConfig.Container)
 	if err != nil {
 		return err

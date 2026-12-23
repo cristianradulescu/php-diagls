@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/cristianradulescu/php-diagls/internal/config"
-	"github.com/cristianradulescu/php-diagls/internal/container"
 	"github.com/cristianradulescu/php-diagls/internal/utils"
 	"go.lsp.dev/protocol"
 )
@@ -89,9 +88,9 @@ func (dp *PhpStan) run(ctx context.Context, files []File) (PhpstanOutputResult, 
 	if dp.config.ConfigFile != "" {
 		configArg = "--configuration=" + utils.ShellQuote(dp.config.ConfigFile)
 	}
-	result := container.RunCommandInContainer(
+	result := runTool(
 		ctx,
-		dp.config.Container,
+		dp.config,
 		fmt.Sprintf("%s analyze %s --memory-limit=-1 --no-progress --error-format=json %s", utils.ShellQuote(dp.config.Path), quotedRelativePaths(files), configArg),
 	)
 
@@ -114,7 +113,7 @@ func (dp *PhpStan) run(ctx context.Context, files []File) (PhpstanOutputResult, 
 // the top-level "errors" array and are returned as an error alongside
 // whatever file diagnostics were produced.
 //
-// The report's "files" keys are paths as seen inside the container, and can
+// The report's "files" keys are absolute paths where phpstan ran, and can
 // name files other than the analysed one: errors inside a trait are keyed by
 // the trait's file plus " (in context of class X)", and bootstrap/included
 // files can show up too. Only entries belonging to relativeFilePath are kept

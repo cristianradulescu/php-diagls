@@ -26,8 +26,8 @@ type recheckState struct {
 	delay time.Duration
 
 	// runMu is held for a whole re-check. A running one isn't cancelled by a
-	// newer one, which waits instead: cancelling only detaches from the tool,
-	// which would keep running in the container next to its successor.
+	// newer one, which waits instead: for a tool in a container, cancelling
+	// only detaches from it, and it would keep running next to its successor.
 	runMu sync.Mutex
 
 	mu    sync.Mutex

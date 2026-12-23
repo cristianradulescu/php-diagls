@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/cristianradulescu/php-diagls/internal/config"
-	"github.com/cristianradulescu/php-diagls/internal/container"
 	"github.com/cristianradulescu/php-diagls/internal/utils"
 	"go.lsp.dev/protocol"
 )
@@ -171,9 +170,9 @@ func mergeMagoDiagnostics(results [][]protocol.Diagnostic) []protocol.Diagnostic
 
 // runCommand runs one mago command on files and returns its report.
 func (dp *Mago) runCommand(ctx context.Context, command string, files []File) (MagoReport, error) {
-	result := container.RunCommandInContainer(
+	result := runTool(
 		ctx,
-		dp.config.Container,
+		dp.config,
 		fmt.Sprintf("%s%s %s --reporting-format=json %s", utils.ShellQuote(dp.config.Path), dp.configArg(), command, quotedRelativePaths(files)),
 	)
 
@@ -348,7 +347,7 @@ func (dp *Mago) Format(ctx context.Context, file File, content string) (string, 
 	defer cancel()
 
 	cmd := fmt.Sprintf("%s%s format --stdin-input --stdin-filepath=%s", utils.ShellQuote(dp.config.Path), dp.configArg(), utils.ShellQuote(file.RelativePath))
-	result := container.RunCommandInContainer(ctx, dp.config.Container, cmd, content)
+	result := runTool(ctx, dp.config, cmd, content)
 
 	if result.Err != nil {
 		if ctx.Err() != nil {

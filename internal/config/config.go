@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -22,8 +23,8 @@ type Config struct {
 	DiagnosticsProviders map[string]DiagnosticsProvider
 	// ProjectRoot is the absolute, cleaned directory the config was loaded
 	// from. It is the only project root: tools run with it as their working
-	// directory in the container and get file paths relative to it, and
-	// files outside it are neither analyzed nor formatted.
+	// directory (in the container or on the host) and get file paths relative
+	// to it, and files outside it are neither analyzed nor formatted.
 	ProjectRoot string
 	initialized bool
 }
@@ -34,8 +35,10 @@ type FormatConfig struct {
 }
 
 type DiagnosticsProvider struct {
-	Enabled      bool         `json:"enabled"`
-	Container    string       `json:"container"`
+	Enabled bool `json:"enabled"`
+	// Container is the Docker container the tool runs in. Without one the
+	// provider is local: the tool runs on the host (see IsLocal).
+	Container    string       `json:"container,omitempty"`
 	Path         string       `json:"path"`
 	ConfigFile   string       `json:"configFile"`
 	Format       FormatConfig `json:"format"`
@@ -43,6 +46,15 @@ type DiagnosticsProvider struct {
 	// Commands lists the subcommands a multi-command tool runs for
 	// diagnostics (currently only mago: "lint", "analyze").
 	Commands []string `json:"commands,omitempty"`
+	// ProjectRoot is Config.ProjectRoot, copied here by LoadConfig because
+	// local tools have to be started in it.
+	ProjectRoot string `json:"-"`
+}
+
+// IsLocal reports whether the provider's tool runs on the host rather than in
+// a container.
+func (provider DiagnosticsProvider) IsLocal() bool {
+	return provider.Container == ""
 }
 
 func (config *Config) IsInitialized() bool {
@@ -83,6 +95,16 @@ func (config *Config) LoadConfig(projectRoot string) (*Config, error) {
 		}
 	} else {
 		return config, fmt.Errorf("no diagnostics providers configured in %s (missing key %s)", configPath, ConfigItemDiagnosticsProviders)
+	}
+
+	for id, provider := range diagnosticsProvidersData {
+		provider.ProjectRoot = projectRoot
+		// The shell looks a name without a slash up in PATH, but a local path
+		// is always relative to the project root.
+		if provider.IsLocal() && provider.Path != "" && !strings.Contains(provider.Path, "/") {
+			provider.Path = "./" + provider.Path
+		}
+		diagnosticsProvidersData[id] = provider
 	}
 
 	config.RawData = rawData

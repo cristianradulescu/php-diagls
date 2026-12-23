@@ -13,7 +13,6 @@ import (
 	"unicode"
 
 	"github.com/cristianradulescu/php-diagls/internal/config"
-	"github.com/cristianradulescu/php-diagls/internal/container"
 	"github.com/cristianradulescu/php-diagls/internal/logging"
 	"github.com/cristianradulescu/php-diagls/internal/utils"
 	"go.lsp.dev/protocol"
@@ -23,7 +22,7 @@ const (
 	PhpCsFixerProviderId   string = "phpcsfixer"
 	PhpCsFixerProviderName string = "php-cs-fixer"
 
-	// maxConcurrentRuleAnalyses bounds how many per-rule docker execs run at
+	// maxConcurrentRuleAnalyses bounds how many per-rule tool runs happen at
 	// once when isolating diagnostics for files with multiple violated rules.
 	maxConcurrentRuleAnalyses = 4
 )
@@ -67,9 +66,9 @@ func (dp *PhpCsFixer) Analyze(ctx context.Context, file File) ([]protocol.Diagno
 	if dp.config.ConfigFile != "" {
 		configArg = "--config " + utils.ShellQuote(dp.config.ConfigFile)
 	}
-	result := container.RunCommandInContainer(
+	result := runTool(
 		ctx,
-		dp.config.Container,
+		dp.config,
 		fmt.Sprintf("%s fix %s --dry-run --diff --verbose --format json %s", utils.ShellQuote(dp.config.Path), utils.ShellQuote(relativeFilePath), configArg),
 	)
 
@@ -98,7 +97,7 @@ func (dp *PhpCsFixer) Analyze(ctx context.Context, file File) ([]protocol.Diagno
 			continue
 		}
 
-		// The per-rule passes are independent docker execs; run them
+		// The per-rule passes are independent tool runs; run them
 		// concurrently (bounded, so we don't fork one process per rule at
 		// once) instead of paying each one's PHP bootstrap serially.
 		rules := file.Rules
@@ -179,7 +178,7 @@ func (dp *PhpCsFixer) ruleIsolationCommand(relativeFilePath string, rule string)
 // isolateRule re-runs php-cs-fixer on relativeFilePath restricted to rule and
 // returns that rule's diff, or "" if the pass failed or changed nothing.
 func (dp *PhpCsFixer) isolateRule(ctx context.Context, relativeFilePath string, rule string) string {
-	result := container.RunCommandInContainer(ctx, dp.config.Container, dp.ruleIsolationCommand(relativeFilePath, rule))
+	result := runTool(ctx, dp.config, dp.ruleIsolationCommand(relativeFilePath, rule))
 	if result.Err != nil {
 		log.Printf("php-cs-fixer: isolated pass for rule %s failed: %v", rule, result.Err)
 		return ""
@@ -419,9 +418,9 @@ func (dp *PhpCsFixer) explainRule(ctx context.Context, rule string) string {
 		return cachedDescription.(string)
 	}
 
-	result := container.RunCommandInContainer(
+	result := runTool(
 		ctx,
-		dp.config.Container,
+		dp.config,
 		fmt.Sprintf("%s describe %s 2>/dev/null", utils.ShellQuote(dp.config.Path), utils.ShellQuote(rule)),
 	)
 
@@ -481,7 +480,7 @@ func (dp *PhpCsFixer) Format(ctx context.Context, file File, content string) (st
 	cmd := fmt.Sprintf("%s fix - --diff %s", utils.ShellQuote(dp.config.Path), configArg)
 
 	startTime := time.Now()
-	result := container.RunCommandInContainer(ctx, dp.config.Container, cmd, content)
+	result := runTool(ctx, dp.config, cmd, content)
 	duration := time.Since(startTime)
 
 	if result.Err != nil {

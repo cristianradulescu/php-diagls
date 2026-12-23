@@ -46,20 +46,19 @@
         },
         "container": {
           "type": "string",
-          "description": "Name of the Docker container where the diagnostic tool is installed",
+          "description": "Name of the Docker container where the diagnostic tool is installed. Omit it to run the tool directly on this machine, which also needs the server to be started with --allow-local.",
           "minLength": 1,
           "examples": ["my-php-container", "php-dev", "app-container"]
         },
         "path": {
           "type": "string",
-          "description": "Full path to the diagnostic tool executable inside the container",
+          "description": "Path to the diagnostic tool executable in the container, or on this machine without one. Absolute, or relative to the project root (e.g. vendor/bin/phpstan); PATH is not searched.",
           "minLength": 1,
-          "pattern": "^/.*",
-          "examples": ["/usr/local/bin/php-cs-fixer", "/usr/bin/phpstan"]
+          "examples": ["/usr/local/bin/php-cs-fixer", "vendor/bin/phpstan"]
         },
         "configFile": {
           "type": "string",
-          "description": "Path to the diagnostic tool configuration file inside the container (relative to project root)",
+          "description": "Path to the diagnostic tool configuration file (relative to project root)",
           "examples": [
             ".php-cs-fixer.dist.php",
             "phpstan.neon",
@@ -75,7 +74,7 @@
           "examples": [["tests"], ["var", "public"], ["src/Legacy/*"]]
         }
       },
-      "required": ["enabled", "container", "path"],
+      "required": ["enabled", "path"],
       "additionalProperties": false
     },
     "formatConfig": {
@@ -109,20 +108,20 @@
         },
         "container": {
           "type": "string",
-          "description": "Name of the Docker container where PHP CS Fixer is installed",
+          "description": "Name of the Docker container where PHP CS Fixer is installed. Omit it to run the tool directly on this machine, which also needs the server to be started with --allow-local.",
           "minLength": 1,
           "examples": ["my-php-container", "php-dev", "app-container"]
         },
         "path": {
           "type": "string",
-          "description": "Full path to php-cs-fixer executable inside the container",
+          "description": "Path to php-cs-fixer executable in the container, or on this machine without one. Absolute, or relative to the project root (e.g. vendor/bin/php-cs-fixer); PATH is not searched.",
           "minLength": 1,
-          "pattern": "^/.*",
           "default": "/usr/local/bin/php-cs-fixer",
           "examples": [
             "/usr/local/bin/php-cs-fixer",
             "/usr/bin/php-cs-fixer",
-            "/app/vendor/bin/php-cs-fixer"
+            "/app/vendor/bin/php-cs-fixer",
+            "vendor/bin/php-cs-fixer"
           ]
         },
         "configFile": {
@@ -147,7 +146,7 @@
           "examples": [["tests"], ["var", "public"], ["src/Legacy/*"]]
         }
       },
-      "required": ["enabled", "container", "path"],
+      "required": ["enabled", "path"],
       "additionalProperties": false
     },
     "phpStanProvider": {
@@ -161,20 +160,20 @@
         },
         "container": {
           "type": "string",
-          "description": "Name of the Docker container where PHPStan is installed",
+          "description": "Name of the Docker container where PHPStan is installed. Omit it to run the tool directly on this machine, which also needs the server to be started with --allow-local.",
           "minLength": 1,
           "examples": ["my-php-container", "php-dev", "app-container"]
         },
         "path": {
           "type": "string",
-          "description": "Full path to phpstan executable inside the container",
+          "description": "Path to phpstan executable in the container, or on this machine without one. Absolute, or relative to the project root (e.g. vendor/bin/phpstan); PATH is not searched.",
           "minLength": 1,
-          "pattern": "^/.*",
           "default": "/usr/local/bin/phpstan",
           "examples": [
             "/usr/local/bin/phpstan",
             "/usr/bin/phpstan",
-            "/app/vendor/bin/phpstan"
+            "/app/vendor/bin/phpstan",
+            "vendor/bin/phpstan"
           ]
         },
         "configFile": {
@@ -196,7 +195,7 @@
           "examples": [["tests"], ["var", "public"], ["src/Legacy/*"]]
         }
       },
-      "required": ["enabled", "container", "path"],
+      "required": ["enabled", "path"],
       "additionalProperties": false
     },
     "phpLintProvider": {
@@ -210,15 +209,14 @@
         },
         "container": {
           "type": "string",
-          "description": "Name of the Docker container where the php binary is installed",
+          "description": "Name of the Docker container where the php binary is installed. Omit it to run the tool directly on this machine, which also needs the server to be started with --allow-local.",
           "minLength": 1,
           "examples": ["my-php-container", "php-dev", "app-container"]
         },
         "path": {
           "type": "string",
-          "description": "Full path to the php executable inside the container",
+          "description": "Path to the php executable in the container, or on this machine without one. Absolute, or relative to the project root; PATH is not searched.",
           "minLength": 1,
-          "pattern": "^/.*",
           "default": "/usr/local/bin/php",
           "examples": ["/usr/local/bin/php", "/usr/bin/php"]
         },
@@ -231,7 +229,7 @@
           "examples": [["tests"], ["var", "public"], ["src/Legacy/*"]]
         }
       },
-      "required": ["enabled", "container", "path"],
+      "required": ["enabled", "path"],
       "additionalProperties": false
     },
     "magoProvider": {
@@ -245,17 +243,16 @@
         },
         "container": {
           "type": "string",
-          "description": "Name of the Docker container where Mago is installed",
+          "description": "Name of the Docker container where Mago is installed. Omit it to run the tool directly on this machine, which also needs the server to be started with --allow-local.",
           "minLength": 1,
           "examples": ["my-php-container", "php-dev", "app-container"]
         },
         "path": {
           "type": "string",
-          "description": "Full path to the mago executable inside the container",
+          "description": "Path to the mago executable in the container, or on this machine without one. Absolute, or relative to the project root (e.g. vendor/bin/mago); PATH is not searched.",
           "minLength": 1,
-          "pattern": "^/.*",
           "default": "/usr/local/bin/mago",
-          "examples": ["/usr/local/bin/mago", "/app/vendor/bin/mago"]
+          "examples": ["/usr/local/bin/mago", "/app/vendor/bin/mago", "vendor/bin/mago"]
         },
         "configFile": {
           "type": "string",
@@ -287,7 +284,7 @@
           "examples": [["tests"], ["var", "public"], ["src/Legacy/*"]]
         }
       },
-      "required": ["enabled", "container", "path"],
+      "required": ["enabled", "path"],
       "additionalProperties": false
     }
   },
@@ -333,6 +330,19 @@
           "format": {
             "enabled": true
           }
+        }
+      }
+    },
+    {
+      "diagnosticsProviders": {
+        "phplint": {
+          "enabled": true,
+          "path": "/usr/bin/php"
+        },
+        "phpstan": {
+          "enabled": true,
+          "path": "vendor/bin/phpstan",
+          "configFile": "phpstan.neon"
         }
       }
     }

@@ -27,23 +27,23 @@ const (
 	diagnosticsDebounceInterval = 300 * time.Millisecond
 
 	// diagnosticsTimeout bounds a single diagnostics analysis run, mirroring
-	// the default formatting timeout, so a wedged docker exec can't leak a
+	// the default formatting timeout, so a wedged tool run can't leak a
 	// goroutine/process for the life of the session.
 	diagnosticsTimeout = 30 * time.Second
 
 	// diagnosticsDeadlineGrace is how close to (or past) the run's deadline a
-	// provider failure counts as the timeout itself. RunCommandInContainer
-	// also wraps each command in the container's `timeout` (rounded up to
-	// whole seconds), which can win the race against our own deadline timer
-	// (scheduler delay, host/VM clock skew) and kill the tool with exit 124;
-	// the provider then reports an ordinary failure ("produced no report
-	// (exit 124)") while ctx.Err() may still be nil.
+	// provider failure counts as the timeout itself. Each command is also
+	// wrapped in `timeout` where it runs, in the container or on the host
+	// (rounded up to whole seconds), which can win the race against our own
+	// deadline timer (scheduler delay, host/VM clock skew) and kill the tool
+	// with exit 124; the provider then reports an ordinary failure ("produced
+	// no report (exit 124)") while ctx.Err() may still be nil.
 	diagnosticsDeadlineGrace = time.Second
 
 	// maxConcurrentAnalyses caps how many files are analyzed at once across
-	// the whole server. Each analysis can fan out into several docker execs,
+	// the whole server. Each analysis can fan out into several tool runs,
 	// and workspace/didChangeWatchedFiles can report hundreds of files after
-	// a branch switch, so without a global bound that becomes a docker storm.
+	// a branch switch, so without a global bound that becomes a process storm.
 	maxConcurrentAnalyses = 4
 )
 
@@ -58,6 +58,12 @@ type Server struct {
 	conn         Conn
 	serverConfig *config.Config
 
+	// AllowLocal permits running tools on the host, for providers without a
+	// container. It is off by default because the project's own config picks
+	// the binary: opening an untrusted project would run its code. Set it
+	// before handling requests (see disableLocalProviders).
+	AllowLocal bool
+
 	// exit is called when the server must terminate the process (the
 	// client's exit notification). Overridable so tests can observe it.
 	exit func(code int)
@@ -68,10 +74,10 @@ type Server struct {
 	inert atomic.Bool
 
 	// pendingConfigError is the message telling the user why an existing
-	// config file couldn't be loaded. It is shown once, on initialized
-	// (taking it), rather than during initialize, since some clients drop
-	// notifications that arrive before they've processed the initialize
-	// result.
+	// config file couldn't be loaded, or which of its providers aren't
+	// allowed to run. It is shown once, on initialized (taking it), rather
+	// than during initialize, since some clients drop notifications that
+	// arrive before they've processed the initialize result.
 	pendingConfigError atomic.Pointer[string]
 
 	// shutdownReceived records whether a shutdown request arrived, which
@@ -303,6 +309,10 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 		s.serverConfig = serverConfig
 
+		if !s.AllowLocal {
+			s.disableLocalProviders()
+		}
+
 		// Preload diagnostics and formatting providers once
 		_ = s.loadDiagnosticsProviders()
 		_ = s.loadFormattingProviders()
@@ -314,6 +324,32 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 	}
 
 	return reply(ctx, resp, nil)
+}
+
+// disableLocalProviders disables the enabled providers without a container, for
+// diagnostics and formatting alike, and leaves a message for the user saying
+// how to allow them. It must run before any provider is loaded: loading one
+// already runs a command.
+func (s *Server) disableLocalProviders() {
+	var disabled []string
+	for id, provider := range s.serverConfig.DiagnosticsProviders {
+		if provider.Enabled && provider.IsLocal() {
+			provider.Enabled = false
+			s.serverConfig.DiagnosticsProviders[id] = provider
+			disabled = append(disabled, id)
+		}
+	}
+	if len(disabled) == 0 {
+		return
+	}
+	sort.Strings(disabled)
+
+	message := fmt.Sprintf(
+		"%s: not running %s: no container is configured, and running tools directly on this machine is off. Set \"container\" in %s, or, if you trust the projects you open, start the server with --allow-local.",
+		config.Name, strings.Join(disabled, ", "), config.ConfigFileName,
+	)
+	log.Printf("%s%s %s", logging.LogTagLSP, logging.LogTagServer, message)
+	s.pendingConfigError.Store(&message)
 }
 
 func (s *Server) handleInitialized(ctx context.Context, reply jsonrpc2.Replier, _ jsonrpc2.Request) error {
@@ -503,7 +539,7 @@ type diagnosticsRun struct {
 // no longer current, in which case it returns ok == false and changes
 // nothing. Otherwise it cancels any diagnostics analysis already in flight
 // for uri (a superseded generation) and returns a context bounded by
-// s.diagnosticsTimeout for the new run, so a wedged docker exec can't outlive
+// s.diagnosticsTimeout for the new run, so a wedged tool run can't outlive
 // the analysis it belongs to. The generation check and the diagCancel update
 // happen under one lock, so a superseded run can never cancel or replace the
 // entry of a newer one.
@@ -626,7 +662,7 @@ func (s *Server) runDiagnostics(uri protocol.DocumentURI, gen uint64) {
 	defer func() { <-s.analysisSem }()
 
 	// A newer request may have arrived (or the document closed) while we
-	// waited for a slot; don't spend docker time on a result that would be
+	// waited for a slot; don't spend a tool run on a result that would be
 	// discarded anyway.
 	ctx, cancel, ok := s.beginDiagnosticsRun(uri, gen)
 	if !ok {
@@ -806,9 +842,10 @@ func (s *Server) loadDiagnosticsProviders() []diagnostics.DiagnosticsProvider {
 	sort.Strings(ids)
 
 	// Each provider's construction validates its container and binary with
-	// docker calls that can take seconds (or time out). This runs from the
-	// initialize handler, which blocks the whole JSON-RPC loop, so validate
-	// all providers concurrently instead of one after another.
+	// docker calls (or a local command) that can take seconds or time out.
+	// This runs from the initialize handler, which blocks the whole JSON-RPC
+	// loop, so validate all providers concurrently instead of one after
+	// another.
 	type result struct {
 		provider diagnostics.DiagnosticsProvider
 		err      error
@@ -826,11 +863,16 @@ func (s *Server) loadDiagnosticsProviders() []diagnostics.DiagnosticsProvider {
 	wg.Wait()
 
 	providers := []diagnostics.DiagnosticsProvider{}
-	for _, r := range results {
+	for i, r := range results {
 		if r.err != nil {
 			s.showWindowMessage(context.Background(), protocol.MessageTypeError, fmt.Sprintf("%v", r.err))
 			continue
 		}
+		where := "locally in " + s.serverConfig.ProjectRoot
+		if providerConfig := s.serverConfig.DiagnosticsProviders[ids[i]]; !providerConfig.IsLocal() {
+			where = "in container " + providerConfig.Container
+		}
+		log.Printf("%s%s Provider %s runs %s", logging.LogTagLSP, logging.LogTagServer, ids[i], where)
 		providers = append(providers, r.provider)
 	}
 
@@ -910,11 +952,11 @@ func (s *Server) collectDiagnostics(ctx context.Context, filePath string) (map[s
 }
 
 // projectFile resolves filePath against the project root the config was
-// loaded from. Tools run in the container with that root as their working
-// directory, so a file outside it can't be handed to them: ok is false and
-// the skip is only logged (purpose names what is skipped), since such files
-// are routinely opened (other checkouts, stubs, go-to-definition targets)
-// and are not an error the user needs to see.
+// loaded from. Tools run with that root as their working directory, so a file
+// outside it can't be handed to them: ok is false and the skip is only logged
+// (purpose names what is skipped), since such files are routinely opened
+// (other checkouts, stubs, go-to-definition targets) and are not an error the
+// user needs to see.
 func (s *Server) projectFile(filePath, purpose string) (diagnostics.File, bool) {
 	rel, ok := utils.RelativeToRoot(s.serverConfig.ProjectRoot, filePath)
 	if !ok {
@@ -929,7 +971,7 @@ func (s *Server) projectFile(filePath, purpose string) (diagnostics.File, bool) 
 // cancelled by us. Providers surface a timeout in different ways: a wrapped
 // context.DeadlineExceeded ("command cancelled: ..."), partial results with no
 // error (php-cs-fixer's per-rule passes only log their failures), or - when the
-// container-side `timeout` wins the race against our deadline - an ordinary
+// `timeout` around the tool wins the race against our deadline - an ordinary
 // tool failure such as exit 124 just before the deadline.
 func providerTimedOut(ctx context.Context, err error) bool {
 	ctxErr := ctx.Err()

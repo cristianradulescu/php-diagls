@@ -1,10 +1,11 @@
 # PHP Diagnostics LSP Server
 
-A Language Server Protocol (LSP) implementation for PHP that provides dynamic diagnostics using configurable external tools like PHP CS Fixer running in Docker containers.
+A Language Server Protocol (LSP) implementation for PHP that provides dynamic diagnostics using configurable external tools like PHP CS Fixer, running in Docker containers or directly on your machine.
 
 ## Features
 
 - **Docker Integration**: Run PHP CS Fixer and other tools inside Docker containers
+- **Local Tools**: Or run them directly on your machine, without Docker (see [Running Tools Locally](#running-tools-locally))
 - **Diagnostics**: Code analysis and issue detection, run when a file is opened or saved, and again when a change in another file may affect it (see [When Diagnostics Run](#when-diagnostics-run))
 - **Document Formatting**: Automatic code formatting using php-cs-fixer or Mago
 - **Configurable**: Use `.php-diagls.json` configuration files for project-specific settings
@@ -59,9 +60,9 @@ Create a `.php-diagls.json` file in your project root directory to configure the
 ### Configuration Options
 
 - **`enabled`**: Quick status toggle for the diagnostic provider
-- **`container`**: Name of the Docker container where the diagnostic provider tool is installed
-- **`path`**: Full path to the diagnostic provider executable inside the container
-- **`configFile`**: (Optional) Path to the diagnostic provider configuration file inside the container
+- **`container`**: Name of the Docker container where the diagnostic provider tool is installed. Leave it out to run the tool on your machine (see [Running Tools Locally](#running-tools-locally))
+- **`path`**: Path to the diagnostic provider executable, in the container or on your machine: absolute, or relative to the project root (e.g. `vendor/bin/phpstan`)
+- **`configFile`**: (Optional) Path to the diagnostic provider configuration file, relative to the project root
 - **`commands`**: (Optional, `mago` only) Which Mago commands to run for diagnostics: `"lint"`, `"analyze"`, or both (the default)
 - **`format.enabled`**: (Optional) Enable document formatting using this provider (`phpcsfixer` or `mago`)
 - **`format.timeoutSeconds`**: (Optional) Nb of seconds to allow the formatting process to run 
@@ -69,15 +70,44 @@ Create a `.php-diagls.json` file in your project root directory to configure the
 
 > **Note:** Tools like php-cs-fixer only apply their own `Finder`-based `exclude()`/`in()` rules when run **without** an explicit file argument. Since php-diagls always invokes the tool against a specific file, those excludes are never consulted — use the `excludePaths` option above to replicate them (e.g. mirror your `.php-cs-fixer.dist.php` Finder excludes here).
 
-> **Note:** The config is read once, from the root of the workspace your editor opens. That directory is the project root: tools run with it as their working directory in the container and are given file paths relative to it. PHP files outside it (another checkout, a stub, a file reached via go-to-definition) are skipped silently, and a `.php-diagls.json` in a subdirectory has no effect.
+> **Note:** The config is read once, from the root of the workspace your editor opens. That directory is the project root: tools run with it as their working directory (a container's own working directory must be set to it) and are given file paths relative to it. PHP files outside it (another checkout, a stub, a file reached via go-to-definition) are skipped silently, and a `.php-diagls.json` in a subdirectory has no effect.
 
-> **Note:** Without a `.php-diagls.json` in the project root the server stays running but does nothing, silently, so it is safe to start it for every PHP project. If the file exists but can't be read or is invalid (e.g. broken JSON or no `diagnosticsProviders` key), the editor shows an error naming the file and the problem, and the server stays inactive; fix the file and restart the language server. Changes to the config always need a restart to take effect.
+> **Note:** Without a `.php-diagls.json` in the project root the server stays running but does nothing, silently, so you can start it for every PHP project (with `--allow-local`, only for projects you trust). If the file exists but can't be read or is invalid (e.g. broken JSON or no `diagnosticsProviders` key), the editor shows an error naming the file and the problem, and the server stays inactive; fix the file and restart the language server. Changes to the config always need a restart to take effect.
+
+### Running Tools Locally
+
+A provider without a `container` (left out or empty) runs its tool directly on your machine. This is decided per provider, so one config can use both:
+
+```json
+{
+  "diagnosticsProviders": {
+    "phplint": {
+      "enabled": true,
+      "path": "/usr/bin/php"
+    },
+    "phpstan": {
+      "enabled": true,
+      "path": "vendor/bin/phpstan",
+      "configFile": "phpstan.neon"
+    }
+  }
+}
+```
+
+It is off until you start the server with `--allow-local` (see [Neovim](#neovim)). Without the flag, these providers neither analyze nor format, and the server says so once at startup.
+
+> **Warning:** `.php-diagls.json` is part of the project and decides which program is run. With `--allow-local`, opening a PHP file in a project you cloned can run that project's code on your machine with your permissions. Only use it if you trust the projects you open.
+
+- `path` is absolute or relative to the project root. `PATH` is not searched, so use `/usr/bin/php` rather than `php`.
+- Scripts such as `vendor/bin/phpstan` start `php` themselves, so it must be on the `PATH` your editor runs with.
+- The server never falls back from a container to your machine: if the container isn't running, the provider fails with an error.
+- Local tools need a Unix-like system (Linux, macOS, WSL).
 
 ### Mago
 
-The `mago` provider runs [Mago](https://github.com/carthage-software/mago) inside the container. By default each file is checked with both `mago lint` and `mago analyze` (run concurrently); set `commands` to run only one of them. Diagnostics are reported with the source `mago lint` / `mago analyze` and the Mago issue code (e.g. `strict-types`, `invalid-argument`).
+The `mago` provider runs [Mago](https://github.com/carthage-software/mago). By default each file is checked with both `mago lint` and `mago analyze` (run concurrently); set `commands` to run only one of them. Diagnostics are reported with the source `mago lint` / `mago analyze` and the Mago issue code (e.g. `strict-types`, `invalid-argument`).
 
-- `configFile` is passed as Mago's `--config`; without it, Mago uses `mago.toml` from the project root (the container's working directory).
+- `configFile` is passed as Mago's `--config`; without it, Mago uses `mago.toml` from the project root.
 - `mago analyze` is given only the current file (or the open files, in a re-check), so it can only resolve classes and functions from other files when your `mago.toml` lists them under `[source] paths` (e.g. `paths = ["src", "tests"]`, plus `includes = ["vendor"]` for dependencies). Without that, expect false `non-existent-class` errors.
 - With `format.enabled`, formatting pipes the buffer through `mago format --stdin-input`. The server formats with a single provider, and `phpcsfixer` takes precedence when both have formatting enabled (see [Choosing a Formatter](#choosing-a-formatter)).
 
@@ -131,7 +161,7 @@ If formatting fails (for example a syntax error the tool refuses to fix, a stopp
 1. **Stdin Processing**: Content is sent to php-cs-fixer via stdin (no temporary files)
 2. **Diff Analysis**: php-cs-fixer returns a unified diff of proposed changes
 3. **Safe Application**: Changes are applied without modifying files on disk
-4. **Container Integration**: Formatting runs inside your specified Docker container
+4. **Same Place as Diagnostics**: Formatting runs in the provider's Docker container, or on your machine if it has none
 
 ### Enabling Formatting
 
@@ -166,14 +196,14 @@ The order does not depend on how the providers are listed in `.php-diagls.json`.
 
 ### Editor Integration
 
-The server always communicates over stdin/stdout. A `--stdio` argument (which some clients, e.g. vscode-languageclient, add automatically) is accepted and ignored.
+The server always communicates over stdin/stdout. A `--stdio` argument (which some clients, e.g. vscode-languageclient, add automatically) is accepted and ignored. `--allow-local` lets providers without a `container` run their tools on your machine; read the warning in [Running Tools Locally](#running-tools-locally) first.
 
 #### Neovim
 
 ```lua
 -- lua/lsp/php_diagls.lua
 return {
-  cmd = { '/path/to/php-diagls' },
+  cmd = { '/path/to/php-diagls' }, -- add '--allow-local' to run tools without a container
   root_markers = { '.git', 'composer.json' },
   filetypes = { 'php'},
 }

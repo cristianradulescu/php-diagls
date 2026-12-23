@@ -1,3 +1,5 @@
+// Package container runs the PHP tools: in a Docker container via `docker
+// exec`, or directly on the host for providers without a container.
 package container
 
 import (
@@ -28,23 +30,42 @@ type CommandResult struct {
 func RunCommandInContainer(ctx context.Context, containerName string, containerCmd string, stdin ...string) *CommandResult {
 	log.Printf("Running cmd: %s", containerCmd)
 
-	stdinInput := ""
-	if len(stdin) > 0 && stdin[0] != "" {
-		stdinInput = stdin[0]
+	args := []string{"exec"}
+	if hasStdin(stdin) {
+		args = append(args, "-i")
 	}
+	args = append(args, containerName, "sh", "-c", boundedShellCommand(ctx, containerCmd))
 
-	shellCmd := boundedShellCommand(ctx, containerCmd)
+	return run(ctx, exec.CommandContext(ctx, "docker", args...), containerCmd, stdin)
+}
 
-	var cmd *exec.Cmd
-	if stdinInput != "" {
+// RunCommandLocally runs localCmd through `sh -c` on the host, with dir as its
+// working directory. When ctx ends, everything the command started is killed,
+// not only the shell. The `timeout` wrapper is used here too: it is what still
+// stops the command if the server itself exits while it runs.
+func RunCommandLocally(ctx context.Context, dir string, localCmd string, stdin ...string) *CommandResult {
+	log.Printf("Running local cmd in %s: %s", dir, localCmd)
+
+	cmd := exec.CommandContext(ctx, "sh", "-c", boundedShellCommand(ctx, localCmd))
+	cmd.Dir = dir
+	killProcessGroupOnCancel(cmd)
+
+	return run(ctx, cmd, localCmd, stdin)
+}
+
+func hasStdin(stdin []string) bool {
+	return len(stdin) > 0 && stdin[0] != ""
+}
+
+// run executes cmd, feeding it stdin if there is any, and collects its result.
+// displayCmd is the tool command cmd wraps, for the log.
+func run(ctx context.Context, cmd *exec.Cmd, displayCmd string, stdin []string) *CommandResult {
+	if hasStdin(stdin) {
 		log.Printf("Using stdin input")
-		cmd = exec.CommandContext(ctx, "docker", "exec", "-i", containerName, "sh", "-c", shellCmd)
-		cmd.Stdin = strings.NewReader(stdinInput)
-	} else {
-		cmd = exec.CommandContext(ctx, "docker", "exec", containerName, "sh", "-c", shellCmd)
+		cmd.Stdin = strings.NewReader(stdin[0])
 	}
-	// If the docker client ignores SIGKILL's effect on its pipes (e.g. a
-	// grandchild still holds stdout), don't block Wait forever.
+	// If the killed process's pipes stay open (e.g. a grandchild still holds
+	// stdout), don't block Wait forever.
 	cmd.WaitDelay = 2 * time.Second
 
 	var stdout bytes.Buffer
@@ -58,7 +79,7 @@ func RunCommandInContainer(ctx context.Context, containerName string, containerC
 	}
 
 	if ctx.Err() != nil {
-		log.Printf("Command cancelled: %s", containerCmd)
+		log.Printf("Command cancelled: %s", displayCmd)
 		return &CommandResult{
 			Stdout:   stdout.Bytes(),
 			Stderr:   stderr.Bytes(),
@@ -79,13 +100,13 @@ func RunCommandInContainer(ctx context.Context, containerName string, containerC
 	}
 }
 
-// boundedShellCommand wraps containerCmd so it is killed inside the container
-// once ctx's deadline passes. Images without a `timeout` binary fall back to
-// running the command unbounded, which is no worse than before.
-func boundedShellCommand(ctx context.Context, containerCmd string) string {
+// boundedShellCommand wraps shellCmd so it is killed where it runs (in the
+// container or on the host) once ctx's deadline passes. Where there is no
+// `timeout` binary the command runs unwrapped.
+func boundedShellCommand(ctx context.Context, shellCmd string) string {
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		return containerCmd
+		return shellCmd
 	}
 
 	seconds := int(math.Ceil(time.Until(deadline).Seconds()))
@@ -93,7 +114,7 @@ func boundedShellCommand(ctx context.Context, containerCmd string) string {
 		seconds = 1
 	}
 
-	quoted := utils.ShellQuote(containerCmd)
+	quoted := utils.ShellQuote(shellCmd)
 	return fmt.Sprintf(
 		"if command -v timeout >/dev/null 2>&1; then exec timeout %d sh -c %s; else exec sh -c %s; fi",
 		seconds, quoted, quoted,
@@ -127,8 +148,7 @@ func ValidateBinaryInContainer(containerName string, binaryPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	containerCmd := fmt.Sprintf("test -x %s", utils.ShellQuote(binaryPath))
-	result := RunCommandInContainer(ctx, containerName, containerCmd)
+	result := RunCommandInContainer(ctx, containerName, isExecutableCommand(binaryPath))
 
 	if result.Err != nil {
 		return fmt.Errorf("could not check binary %s in container %s: %w", binaryPath, containerName, result.Err)
@@ -138,4 +158,26 @@ func ValidateBinaryInContainer(containerName string, binaryPath string) error {
 	}
 
 	return nil
+}
+
+// ValidateLocalBinary checks that binaryPath, absolute or relative to
+// projectRoot, is an executable file on the host.
+func ValidateLocalBinary(projectRoot string, binaryPath string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	result := RunCommandLocally(ctx, projectRoot, isExecutableCommand(binaryPath))
+
+	if result.Err != nil {
+		return fmt.Errorf("could not check local binary %q in %s: %w", binaryPath, projectRoot, result.Err)
+	}
+	if result.ExitCode != 0 {
+		return fmt.Errorf("local binary %q not found or not executable (project root: %s)", binaryPath, projectRoot)
+	}
+
+	return nil
+}
+
+func isExecutableCommand(binaryPath string) string {
+	return "test -x " + utils.ShellQuote(binaryPath)
 }

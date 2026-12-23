@@ -18,6 +18,7 @@ func main() {
 	// Many LSP clients pass --stdio to select the transport. It's the only
 	// one this server speaks, so the flag is accepted and ignored.
 	flag.Bool("stdio", false, "accepted for client compatibility; stdio is the only transport")
+	allowLocal := flag.Bool("allow-local", false, "run the tools of providers without a container on this machine; a project's config picks the binary, so opening an untrusted project can then run its code")
 	// Usage and flag errors must never reach stdout, which the LSP stream owns.
 	// flag already defaults to stderr; set it explicitly so that stays true.
 	flag.CommandLine.SetOutput(os.Stderr)
@@ -43,10 +44,11 @@ func main() {
 	log.Printf("%s%s LSP server connection established", logging.LogTagLSP, logging.LogTagMain)
 
 	lspServer := server.New(conn)
+	lspServer.AllowLocal = *allowLocal
 	log.Printf("%s%s Starting to handle requests...", logging.LogTagLSP, logging.LogTagMain)
 	// CancelHandler intercepts $/cancelRequest and cancels the context of the
 	// matching in-flight request, so long-running handlers (formatting) can
-	// stop their docker exec when the client gives up on them.
+	// stop their tool run when the client gives up on them.
 	conn.Go(ctx, protocol.CancelHandler(lspServer.Handle))
 
 	// Wait for the connection to be done (e.g., closed by the client or an error occurs).

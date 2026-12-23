@@ -5,7 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 Go LSP server for PHP. It doesn't analyze PHP itself — it shells out to
 `docker exec <container> sh -c "<cmd>"` to run tools (php-cs-fixer, phpstan,
-phplint) that are installed inside a user-specified Docker container. See
+phplint, mago) that are installed inside a user-specified Docker container, or
+to `sh -c "<cmd>"` on the host for providers without a `container`. See
 `README.md` for the user-facing config format (`.php-diagls.json`).
 
 ## Commands
@@ -20,7 +21,9 @@ phplint) that are installed inside a user-specified Docker container. See
 `main.go` → `internal/server` (LSP JSON-RPC handlers) → `internal/diagnostics`
 (one file per provider: `phpcsfixer.go`, `phpstan.go`, `phplint.go`, `mago.go`, all
 implementing the `DiagnosticsProvider` interface in `main.go`) →
-`internal/container` (the only place that actually calls `docker exec`).
+`internal/container` (the only place that starts processes, via `docker exec`
+or locally). Providers run their tool with `runTool` (`main.go`), which picks
+between the two; they never call `internal/container` themselves.
 `internal/config` loads `.php-diagls.json`. `internal/formatting` wraps
 the enabled diagnostics providers that have `Format.Enabled` (phpcsfixer or
 mago) behind a separate `FormattingProvider` interface. Only one formats:
@@ -51,9 +54,21 @@ implement `BatchAnalyzer` (`AnalyzeBatch` must return for each file what
   on `initialized`. Diagnostics/format providers are cached after first
   load — editing `.php-diagls.json` has no effect until the LSP session is
   restarted.
+- **A provider without `container` is local** (`DiagnosticsProvider.IsLocal`)
+  and only runs with the `--allow-local` flag (`Server.AllowLocal`), because
+  `.php-diagls.json` comes with the project and picks the binary. The gate is
+  `disableLocalProviders`: it clears `Enabled` right after the config is
+  loaded, before any provider is created (the binary check already runs a
+  command), so diagnostics and formatting are both covered. Anything new that
+  runs a provider's tool must respect `Enabled`.
+- **Local commands run in their own process group**, which is killed as a whole
+  on cancel/timeout (`procgroup_unix.go`); killing only the shell would leave
+  the tool and phpstan's workers running. On Windows it builds but does
+  nothing. Local paths are relative to the project root, never looked up in
+  `PATH`: `LoadConfig` turns `phpstan.phar` into `./phpstan.phar`.
 - **The project root is the directory the config was loaded from**
-  (`config.Config.ProjectRoot`, absolute). Tools run with the container's
-  working directory assumed to be that root, so the server
+  (`config.Config.ProjectRoot`, absolute). Tools run with it as their working
+  directory (set for local ones, assumed for a container's), so the server
   (`Server.projectFile`, via `utils.RelativeToRoot`) resolves each file
   against it once and hands providers a `diagnostics.File` with the relative
   path; providers never discover a root themselves. Files outside the root
@@ -69,7 +84,7 @@ implement `BatchAnalyzer` (`AnalyzeBatch` must return for each file what
   Neovim's `autoread` sends (re-checks all), and the `php-diagls/refresh`
   command. After `recheckDelay` each `BatchAnalyzer` runs once for all open
   files; files whose buffer differs from disk are left out. A running re-check
-  is never cancelled (the tool would keep running in the container); the next
+  is never cancelled (a tool in a container would keep running); the next
   one waits for it. On failure the old diagnostics stay.
 - **Diagnostics are stored per provider for open documents** (`documents.go`),
   since a publish replaces everything the client shows for a file. Own runs and
@@ -88,7 +103,7 @@ implement `BatchAnalyzer` (`AnalyzeBatch` must return for each file what
   consulted. Use each provider's `excludePaths` field in `.php-diagls.json`
   (checked via `utils.IsPathExcluded`, wired into every provider's
   `Analyze`) to replicate exclusions instead.
-- **php-cs-fixer diagnostics run 2 docker execs per detected rule** (when
+- **php-cs-fixer diagnostics run 2 commands per detected rule** (when
   more than one rule is violated): one `fix --dry-run` pass to find which
   rules are violated, then one `fix --dry-run --rules <rule>` per violated
   rule to isolate its diff. This is intentionally how per-rule diagnostic
@@ -123,9 +138,12 @@ implement `BatchAnalyzer` (`AnalyzeBatch` must return for each file what
   access is available or needed for `go test ./...`; the `docker` CLI binary
   just needs to exist on PATH (it does in this environment) for `exec.Command`
   to run and fail cleanly.
-- The binary's only flag is `--stdio`, a no-op accepted because LSP clients
-  pass it by convention; unknown flags still fail. LSP communication is
-  always over stdin/stdout and logs (and flag usage/errors) always go to stderr.
+- Tests for local mode (`local_test.go`) use small shell scripts as the tools
+  and a fake `docker` on `PATH` to prove it isn't called.
+- The binary's flags are `--allow-local` (see above) and `--stdio`, a no-op
+  accepted because LSP clients pass it by convention; unknown flags still
+  fail. LSP communication is always over stdin/stdout and logs (and flag
+  usage/errors) always go to stderr.
 
 ## Style notes
 - Commit messages are short, imperative, no prefix (e.g. "Fix formatting

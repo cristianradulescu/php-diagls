@@ -397,6 +397,102 @@ func TestInitialize_WithoutUsableConfigStaysInert(t *testing.T) {
 
 func ptr[T any](v T) *T { return &v }
 
+// Providers without a container run on the host only with AllowLocal; without
+// it none of their commands may run, not even the binary check.
+func TestInitialize_LocalProvidersNeedAllowLocal(t *testing.T) {
+	const localLint = `"phplint": {"enabled": true, "path": "tool"}`
+	const localFixer = `"phpcsfixer": {"enabled": true, "path": "vendor/bin/fixer", "format": {"enabled": true}}`
+
+	tests := []struct {
+		name           string
+		allowLocal     bool
+		providers      string
+		wantProviders  int
+		wantFormatters int
+		// wantMessage are substrings of the one expected window message;
+		// nil means no message at all.
+		wantMessage []string
+	}{
+		{name: "allowed", allowLocal: true, providers: localLint + "," + localFixer, wantProviders: 2, wantFormatters: 1},
+		{
+			name:        "not allowed",
+			providers:   localLint + "," + localFixer,
+			wantMessage: []string{"phpcsfixer, phplint", "--allow-local", config.ConfigFileName},
+		},
+		{name: "not allowed but disabled", providers: `"phplint": {"enabled": false, "path": "tool"}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Resolved, since the scripts report their working directory.
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(dir, "vendor/bin"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range []string{"tool", "vendor/bin/fixer"} {
+				if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\npwd > ran\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(`{"diagnosticsProviders": {`+tt.providers+`}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			conn := newFakeConn()
+			s := New(conn)
+			s.exit = func(code int) { t.Fatalf("unexpected exit(%d)", code) }
+			s.AllowLocal = tt.allowLocal
+			call(t, s, protocol.MethodInitialize, protocol.InitializeParams{RootURI: fileURI(dir, "")}, newReply())
+			if msgs := conn.messages(); len(msgs) != 0 {
+				t.Errorf("nothing may be sent before the initialize result is processed, got %v", msgs)
+			}
+			notify(t, s, protocol.MethodInitialized, protocol.InitializedParams{})
+
+			if len(s.diagnosticsProviders) != tt.wantProviders {
+				t.Errorf("got %d diagnostics providers, want %d", len(s.diagnosticsProviders), tt.wantProviders)
+			}
+			if len(s.formattingProviders) != tt.wantFormatters {
+				t.Errorf("got %d formatting providers, want %d", len(s.formattingProviders), tt.wantFormatters)
+			}
+
+			file := filepath.Join(dir, "a.php")
+			if err := os.WriteFile(file, []byte("<?php\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			s.collectDiagnostics(t.Context(), file)
+			call(t, s, protocol.MethodTextDocumentFormatting, protocol.DocumentFormattingParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: fileURI(dir, "a.php")},
+			}, newReply())
+			ran, _ := os.ReadFile(filepath.Join(dir, "ran"))
+			if want := map[bool]string{true: dir}[tt.allowLocal]; strings.TrimSpace(string(ran)) != want {
+				t.Errorf("tools ran in %q, want %q", ran, want)
+			}
+
+			if tt.allowLocal {
+				return
+			}
+			msgs := conn.notifications(protocol.MethodWindowShowMessage)
+			if tt.wantMessage == nil {
+				if len(msgs) != 0 {
+					t.Errorf("expected no message, got %v", conn.messages())
+				}
+				return
+			}
+			if len(msgs) != 1 {
+				t.Fatalf("expected exactly one window message, got %v", conn.messages())
+			}
+			for _, want := range tt.wantMessage {
+				if message := msgs[0].params.(*protocol.ShowMessageParams).Message; !strings.Contains(message, want) {
+					t.Errorf("message %q should contain %q", message, want)
+				}
+			}
+		})
+	}
+}
+
 // An inert server must do nothing for whatever a client still sends it: no
 // analysis or formatting (providers installed after initialize are never
 // called), no publish, no message, and shutdown/exit still work.
